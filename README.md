@@ -1,0 +1,103 @@
+# WireDesk
+
+Simple, fast, zero-dependency remote desktop server for Debian / Pop!_OS **Wayland (COSMIC)** paired with a native **Android Kotlin** client, built for use over a **WireGuard VPN**.
+
+## Why this stack?
+
+- **Server (`server/`)**: Python 3 (`asyncio` + stdlib RFC 6455 WebSocket) talking directly to `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`), **PipeWire**, and **GStreamer** (`pipewiresrc ! videoscale ! jpegenc ! appsink`). Heavy frame capture and JPEG compression run in native C inside PipeWire/GStreamer with **zero `pip` dependencies**.
+- **Client (`android/`)**: Native Kotlin Android app (Material 3 dark UI, OkHttp3 WebSocket, background JPEG decoder) with full-screen canvas, pinch-to-zoom, Touchpad & Direct Touch modes, soft keyboard IME bridge (supports Spanish accented characters and `ñ`), and sticky modifier keys (`Ctrl`, `Alt`, `Super`).
+- **Protocol**: See [docs/protocol.md](docs/protocol.md).
+
+---
+
+## 1. Run the Linux Server
+
+### First start
+```bash
+./server/run.sh
+```
+On startup, the server:
+1. Creates `~/.config/wiredesk/config.json` (`0600`) with a randomly generated auth token.
+2. Prints your bind address, token, and detected network interfaces.
+3. Opens the COSMIC/Wayland **Remote Desktop / ScreenCast** permission prompt — approve it once. WireDesk saves the portal `restore_token` in `~/.config/wiredesk/restore_token` (`0600`) so future restarts skip the prompt when supported by your portal.
+
+### Useful CLI flags
+```bash
+./server/run.sh --show-token                 # Print current token
+./server/run.sh --reset-token                # Rotate auth token
+./server/run.sh --port 5909 --fps 20 --quality 70 --max-width 1280
+./server/run.sh --mock                       # Synthetic test frames (no portal required)
+```
+
+### Restrict firewall access to WireGuard only
+WireDesk uses plaintext WebSocket (`ws://`) because WireGuard already encrypts the tunnel. Do **not** expose port `5909` to the public internet:
+```bash
+sudo ufw allow in on wg0 to any port 5909 proto tcp
+```
+*(Replace `wg0` with your WireGuard interface name.)*
+
+### Optional: run automatically on login (`systemd --user`)
+```bash
+mkdir -p ~/.config/systemd/user
+cp server/wiredesk.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now wiredesk.service
+```
+Check logs with:
+```bash
+journalctl --user -u wiredesk.service -f
+```
+
+---
+
+## 2. Install & Use the Android Client
+
+### Install the APK
+Build output path:
+```text
+android/app/build/outputs/apk/debug/app-debug.apk
+```
+Install over USB with ADB:
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+Or copy `app-debug.apk` to your phone and open it to install.
+
+### Connect
+1. Enable your **WireGuard** tunnel on Android.
+2. Open **WireDesk**.
+3. Enter your PC's WireGuard IP (e.g., `10.0.0.2`), port (`5909`), and the auth token printed by `./server/run.sh --show-token`.
+4. Tap **Connect** (the profile is saved locally for one-tap reconnection).
+
+### Controls cheatsheet
+| Action | Touchpad Mode (default) | Direct Mode |
+| :--- | :--- | :--- |
+| Move cursor | 1-finger drag | Tap target |
+| Left click | 1-finger tap | 1-finger tap |
+| Right click | 2-finger tap (or `R-Clk` button) | Long press (or `R-Clk` button) |
+| Scroll | 2-finger vertical drag | — |
+| Click & drag / select | Long press, then drag | — |
+| Zoom & pan viewport | — | 2-finger pinch / drag |
+
+Toolbar controls:
+- **Touchpad / Direct**: toggle input mode.
+- **R-Clk**: send right click at current pointer position.
+- **⌨**: open Android soft keyboard (supports accented chars, `ñ`, Enter, Backspace).
+- **Fn**: toggle special keys bar (`Esc`, `Tab`, sticky `Ctrl`/`Alt`/`Super`, arrows, `Del`, `Home`, `End`, `PgUp`, `PgDn`, `Ctrl+C`, `Ctrl+V`, `Alt+Tab`).
+- **Q**: switch stream quality (`Low`, `Balanced`, `High`) on the fly.
+- **▲ / ☰**: collapse or expand the top bar for a full unobstructed screen.
+
+---
+
+## 3. Running Tests
+
+### Server tests (zero extra deps)
+```bash
+PYTHONPATH=server python3 -m unittest discover -s server/tests -v
+```
+
+### Android unit tests & APK build
+```bash
+cd android
+gradle testDebugUnitTest assembleDebug
+```
