@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=WireDesk
+GenericName=Remote Desktop Server
+Comment=Start WireDesk remote desktop server in the system tray at login
+Exec=/usr/bin/wiredesk
+Icon=wiredesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+StartupNotify=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2

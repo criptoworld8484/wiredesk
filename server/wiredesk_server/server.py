@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from typing import Any
 
 from .backend import DesktopBackend
@@ -75,9 +76,16 @@ class _ClientSession:
 class WireDeskServer:
     """Coordinates WebSocket clients, token auth, frame broadcast, and input routing."""
 
-    def __init__(self, config: ServerConfig, backend: DesktopBackend) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        backend: DesktopBackend,
+        *,
+        on_clients_changed: Callable[[int], None] | None = None,
+    ) -> None:
         self.config = config
         self.backend = backend
+        self._on_clients_changed = on_clients_changed
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[_ClientSession] = set()
@@ -86,6 +94,15 @@ class WireDeskServer:
         self._screen_width = 0
         self._screen_height = 0
         self._auth_failures: dict[str, deque[float]] = defaultdict(deque)
+
+    def _notify_clients_changed(self) -> None:
+        cb = self._on_clients_changed
+        if cb is None:
+            return
+        try:
+            cb(len(self._clients))
+        except Exception as exc:
+            LOG.debug("Ignoring on_clients_changed callback error: %s", exc)
 
     @property
     def bound_port(self) -> int:
@@ -227,6 +244,7 @@ class WireDeskServer:
             session = _ClientSession(ws)
             self._clients.add(session)
             session.start()
+            self._notify_clients_changed()
             if self._latest_frame is not None:
                 session.offer_frame(self._latest_frame)
 
@@ -250,6 +268,7 @@ class WireDeskServer:
             if session is not None:
                 self._clients.discard(session)
                 await session.close()
+                self._notify_clients_changed()
                 LOG.info("Client disconnected from %s (active=%d)", ws.peer_ip, len(self._clients))
             else:
                 await ws.close()

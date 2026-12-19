@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PYTHONPATH="/usr/lib/wiredesk${PYTHONPATH:+:${PYTHONPATH}}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --no-tray)
+            shift_args=()
+            for a in "$@"; do
+                [[ "$a" == "--no-tray" ]] || shift_args+=("$a")
+            done
+            exec python3 -m wiredesk_server "${shift_args[@]}"
+            ;;
+        --show-token|--reset-token|--help|-h|--version)
+            exec python3 -m wiredesk_server "$@"
+            ;;
+    esac
+done
+
+exec python3 -m wiredesk_server --tray "$@"

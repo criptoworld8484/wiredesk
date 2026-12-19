@@ -10,11 +10,28 @@ Simple, fast, zero-dependency remote desktop server for Debian / Pop!_OS **Wayla
 
 ---
 
-## 1. Run the Linux Server
+## 1. Install & Run the Linux Server
 
-### First start
+### Option A: Install the `.deb` package (recommended — autostart + status bar icon)
 ```bash
-./server/run.sh
+sudo apt install ./dist/wiredesk_0.1.0_all.deb
+```
+Once installed:
+- WireDesk starts automatically at login (`/etc/xdg/autostart/wiredesk.desktop`) and shows a minimalist icon in the status bar near the clock (`StatusNotifierItem` + `DBusMenu`):
+  - **Sky-blue dot**: server running, waiting for a connection.
+  - **Emerald dot**: remote Android client connected.
+  - **Muted / slashed icon**: server stopped.
+- Click the tray icon to **Copy Auth Token**, **Show Connection Info**, **Reset Auth Token**, **Stop / Start Server**, or **Quit**.
+- Launch manually from the app menu or run `wiredesk` (tray mode) / `wiredesk-server` (headless CLI).
+- To rebuild the `.deb` package from source:
+  ```bash
+  ./scripts/build-deb.sh
+  ```
+
+### Option B: Run directly from source
+```bash
+./server/run.sh          # Headless CLI
+./server/run.sh --tray   # With status bar tray icon
 ```
 On startup, the server:
 1. Creates `~/.config/wiredesk/config.json` (`0600`) with a randomly generated auth token.

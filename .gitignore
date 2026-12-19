@@ -17,6 +17,9 @@ android/.idea/
 *.keystore
 *.jks
 
+# Packaging output
+dist/
+
 # Runtime / Secrets
 *.log
 config.json

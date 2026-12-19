@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WireDesk
+GenericName=Remote Desktop Server
+Comment=Lightweight Wayland/COSMIC remote desktop server for WireGuard VPN
+Exec=/usr/bin/wiredesk
+Icon=wiredesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+Keywords=remote;desktop;vnc;wayland;wireguard;vpn;
+StartupNotify=false

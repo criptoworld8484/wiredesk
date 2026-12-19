@@ -63,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate and save a new auth token",
     )
     parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Run with a StatusNotifierItem system tray icon in the status bar",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         help="Use synthetic JPEG backend instead of XDG Desktop Portal (testing only)",
@@ -128,6 +133,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg.max_width = clamp_int(args.max_width, MIN_MAX_WIDTH, MAX_MAX_WIDTH)
     if args.token:
         cfg.token = args.token
+
+    if args.tray:
+        from .tray import TrayApp
+
+        return TrayApp(cfg, use_mock=args.mock).run()
 
     backend: DesktopBackend
     if args.mock:
