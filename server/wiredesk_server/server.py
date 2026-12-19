@@ -1,0 +1,287 @@
+"""Asyncio WebSocket server bridging clients and the DesktopBackend."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import time
+from collections import defaultdict, deque
+from typing import Any
+
+from .backend import DesktopBackend
+from .config import ServerConfig
+from .protocol import (
+    char_to_keysym,
+    encode_video_frame,
+    parse_client_message,
+)
+from .ws import OPCODE_TEXT, WebSocketConnection, WebSocketError
+
+LOG = logging.getLogger("wiredesk.server")
+
+AUTH_TIMEOUT_SECONDS = 5.0
+AUTH_MAX_FAILURES = 5
+AUTH_WINDOW_SECONDS = 60.0
+CLOSE_AUTH_FAILED = 4001
+
+
+class _ClientSession:
+    """Holds one authenticated client with a depth-1 drop-oldest frame queue."""
+
+    def __init__(self, ws: WebSocketConnection) -> None:
+        self.ws = ws
+        self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        self._sender_task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        self._sender_task = asyncio.create_task(self._sender_loop())
+
+    def offer_frame(self, payload: bytes) -> None:
+        if self.ws.closed:
+            return
+        if self._frame_queue.full():
+            try:
+                self._frame_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._frame_queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+    async def _sender_loop(self) -> None:
+        while not self.ws.closed:
+            payload = await self._frame_queue.get()
+            if self.ws.closed:
+                break
+            try:
+                await self.ws.send_binary(payload)
+            except (OSError, ConnectionError):
+                break
+
+    async def close(self) -> None:
+        if self._sender_task is not None:
+            self._sender_task.cancel()
+            try:
+                await self._sender_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._sender_task = None
+        await self.ws.close()
+
+
+class WireDeskServer:
+    """Coordinates WebSocket clients, token auth, frame broadcast, and input routing."""
+
+    def __init__(self, config: ServerConfig, backend: DesktopBackend) -> None:
+        self.config = config
+        self.backend = backend
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self._clients: set[_ClientSession] = set()
+        self._seq = 0
+        self._latest_frame: bytes | None = None
+        self._screen_width = 0
+        self._screen_height = 0
+        self._auth_failures: dict[str, deque[float]] = defaultdict(deque)
+
+    @property
+    def bound_port(self) -> int:
+        if self._server is None or not self._server.sockets:
+            return self.config.port
+        return int(self._server.sockets[0].getsockname()[1])
+
+    def _is_rate_limited(self, ip: str) -> bool:
+        now = time.monotonic()
+        bucket = self._auth_failures[ip]
+        while bucket and now - bucket[0] > AUTH_WINDOW_SECONDS:
+            bucket.popleft()
+        return len(bucket) >= AUTH_MAX_FAILURES
+
+    def _record_auth_failure(self, ip: str) -> None:
+        self._auth_failures[ip].append(time.monotonic())
+
+    def _on_backend_frame(self, width: int, height: int, jpeg_bytes: bytes) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._broadcast_frame, width, height, jpeg_bytes)
+
+    def _broadcast_frame(self, width: int, height: int, jpeg_bytes: bytes) -> None:
+        self._seq = (self._seq + 1) & 0xFFFFFFFF
+        if width > 0 and height > 0:
+            self._screen_width = width
+            self._screen_height = height
+        payload = encode_video_frame(width, height, self._seq, jpeg_bytes)
+        self._latest_frame = payload
+        for client in list(self._clients):
+            client.offer_frame(payload)
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        width, height = self.backend.start(self._on_backend_frame)
+        if width > 0 and height > 0:
+            self._screen_width = width
+            self._screen_height = height
+        self._server = await asyncio.start_server(
+            self._handle_connection,
+            host=self.config.host,
+            port=self.config.port,
+        )
+        LOG.info("WireDesk listening on ws://%s:%d/ws", self.config.host, self.bound_port)
+
+    async def serve_forever(self) -> None:
+        assert self._server is not None
+        await self._server.serve_forever()
+
+    async def stop(self) -> None:
+        self.backend.stop()
+        for client in list(self._clients):
+            await client.close()
+        self._clients.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _send_json(self, ws: WebSocketConnection, obj: dict[str, Any]) -> None:
+        await ws.send_text(json.dumps(obj))
+
+    async def _authenticate(self, ws: WebSocketConnection) -> bool:
+        ip = ws.peer_ip
+        if self._is_rate_limited(ip):
+            LOG.warning("Rate-limited auth attempt from %s", ip)
+            await self._send_json(ws, {"type": "auth_error", "reason": "too many failed attempts"})
+            await ws.close(CLOSE_AUTH_FAILED, "rate limited")
+            return False
+
+        try:
+            msg = await asyncio.wait_for(ws.recv(), timeout=AUTH_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            await self._send_json(ws, {"type": "auth_error", "reason": "auth timeout"})
+            await ws.close(CLOSE_AUTH_FAILED, "auth timeout")
+            return False
+
+        if msg is None or msg.opcode != OPCODE_TEXT:
+            await self._send_json(ws, {"type": "auth_error", "reason": "expected auth message"})
+            await ws.close(CLOSE_AUTH_FAILED, "invalid auth")
+            return False
+
+        try:
+            parsed = parse_client_message(msg.text)
+        except ValueError as exc:
+            await self._send_json(ws, {"type": "auth_error", "reason": str(exc)})
+            await ws.close(CLOSE_AUTH_FAILED, "invalid auth")
+            return False
+
+        if parsed["type"] != "auth":
+            await self._send_json(ws, {"type": "auth_error", "reason": "auth required first"})
+            await ws.close(CLOSE_AUTH_FAILED, "auth required")
+            return False
+
+        if not hmac.compare_digest(parsed["token"], self.config.token):
+            self._record_auth_failure(ip)
+            LOG.warning("Rejected invalid token from %s", ip)
+            await self._send_json(ws, {"type": "auth_error", "reason": "invalid token"})
+            await ws.close(CLOSE_AUTH_FAILED, "invalid token")
+            return False
+
+        self._auth_failures.pop(ip, None)
+        return True
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            ws = await WebSocketConnection.accept(reader, writer)
+        except (WebSocketError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            LOG.debug("WebSocket handshake failed: %s", exc)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+            return
+
+        session: _ClientSession | None = None
+        try:
+            if not await self._authenticate(ws):
+                return
+
+            await self._send_json(
+                ws,
+                {
+                    "type": "auth_ok",
+                    "width": self._screen_width,
+                    "height": self._screen_height,
+                    "fps": self.config.fps,
+                    "quality": self.config.quality,
+                    "max_width": self.config.max_width,
+                },
+            )
+
+            session = _ClientSession(ws)
+            self._clients.add(session)
+            session.start()
+            if self._latest_frame is not None:
+                session.offer_frame(self._latest_frame)
+
+            LOG.info("Client authenticated from %s (active=%d)", ws.peer_ip, len(self._clients))
+
+            while not ws.closed:
+                msg = await ws.recv()
+                if msg is None:
+                    break
+                if msg.opcode != OPCODE_TEXT:
+                    continue
+                try:
+                    parsed = parse_client_message(msg.text)
+                except ValueError as exc:
+                    LOG.debug("Ignoring invalid message from %s: %s", ws.peer_ip, exc)
+                    continue
+                await self._dispatch(ws, parsed)
+        except (WebSocketError, ConnectionError, OSError) as exc:
+            LOG.debug("Connection error from %s: %s", ws.peer_ip, exc)
+        finally:
+            if session is not None:
+                self._clients.discard(session)
+                await session.close()
+                LOG.info("Client disconnected from %s (active=%d)", ws.peer_ip, len(self._clients))
+            else:
+                await ws.close()
+
+    async def _dispatch(self, ws: WebSocketConnection, msg: dict[str, Any]) -> None:
+        mtype = msg["type"]
+        if mtype == "mouse_move_abs":
+            self.backend.pointer_motion_abs(msg["x"], msg["y"])
+        elif mtype == "mouse_move_rel":
+            self.backend.pointer_motion_rel(msg["dx"], msg["dy"])
+        elif mtype == "mouse_button":
+            self.backend.pointer_button(msg["code"], msg["down"])
+        elif mtype == "mouse_scroll":
+            self.backend.pointer_scroll(msg["dx"], msg["dy"])
+        elif mtype == "key":
+            self.backend.keyboard_keysym(msg["keysym"], msg["down"])
+        elif mtype == "text":
+            for ch in msg["text"]:
+                sym = char_to_keysym(ch)
+                if sym is not None:
+                    self.backend.keyboard_keysym(sym, True)
+                    self.backend.keyboard_keysym(sym, False)
+        elif mtype == "settings":
+            fps = msg.get("fps")
+            quality = msg.get("quality")
+            max_width = msg.get("max_width")
+            if fps is not None:
+                self.config.fps = fps
+            if quality is not None:
+                self.config.quality = quality
+            if max_width is not None:
+                self.config.max_width = max_width
+            self.backend.update_settings(fps=fps, quality=quality, max_width=max_width)
+        elif mtype == "ping":
+            await self._send_json(ws, {"type": "pong", "ts": msg["ts"]})

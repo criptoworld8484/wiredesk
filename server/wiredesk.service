@@ -1,0 +1,14 @@
+[Unit]
+Description=WireDesk Wayland Remote Desktop Server
+After=graphical-session.target pipewire.service xdg-desktop-portal.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 -m wiredesk_server --port 5909
+Environment=PYTHONPATH=%h/Documents/OpenCode/MyVPN_server_and_client/server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
