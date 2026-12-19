@@ -46,6 +46,39 @@ def compute_scaled_size(src_w: int, src_h: int, max_width: int) -> tuple[int, in
     return (out_w, out_h)
 
 
+def build_select_devices_options(
+    handle_token: str,
+    *,
+    persist: bool = True,
+    restore_token: str | None = None,
+) -> dict[str, Any]:
+    """Build plain options dict for RemoteDesktop.SelectDevices."""
+    opts: dict[str, Any] = {
+        "handle_token": handle_token,
+        "types": DEVICE_KEYBOARD | DEVICE_POINTER,
+    }
+    if persist:
+        opts["persist_mode"] = PERSIST_MODE_PERSISTENT
+        if restore_token:
+            opts["restore_token"] = restore_token
+    return opts
+
+
+def build_select_sources_options(handle_token: str) -> dict[str, Any]:
+    """Build plain options dict for ScreenCast.SelectSources on a RemoteDesktop session.
+
+    NOTE: xdg-desktop-portal forbids persist_mode/restore_token on ScreenCast.SelectSources
+    when the session is a RemoteDesktop session (raises InvalidArgument: "Remote desktop
+    sessions cannot persist"). Persistence is configured only on RemoteDesktop.SelectDevices.
+    """
+    return {
+        "handle_token": handle_token,
+        "types": SOURCE_MONITOR,
+        "multiple": False,
+        "cursor_mode": CURSOR_MODE_EMBEDDED,
+    }
+
+
 class PortalError(RuntimeError):
     """Raised when the XDG Desktop Portal rejects or fails a session step."""
 
@@ -148,6 +181,28 @@ class PortalBackend(DesktopBackend):
         self._loop_thread.start()
         ready.wait(timeout=5.0)
 
+    def _to_dbus_dict(self, opts: dict[str, Any]) -> Any:
+        dbus = self._dbus
+        converted: dict[str, Any] = {}
+        for key, value in opts.items():
+            if isinstance(value, bool):
+                converted[key] = dbus.Boolean(value)
+            elif isinstance(value, int):
+                converted[key] = dbus.UInt32(value)
+            elif isinstance(value, str):
+                converted[key] = dbus.String(value)
+            else:
+                converted[key] = value
+        return dbus.Dictionary(converted, signature="sv")
+
+    def _get_portal_version(self, iface_name: str) -> int:
+        try:
+            props = self._dbus.Interface(self._portal, "org.freedesktop.DBus.Properties")
+            return int(props.Get(iface_name, "version"))
+        except Exception as exc:
+            LOG.debug("Could not read %s version: %s", iface_name, exc)
+            return 1
+
     def _establish_portal_session(self, use_restore_token: bool) -> tuple[int, int, int]:
         dbus = self._dbus
         # 1. CreateSession
@@ -155,43 +210,60 @@ class PortalBackend(DesktopBackend):
         sess_tok = self._make_handle_token("sess")
         res = self._portal_call(
             lambda: self._rd_iface.CreateSession(
-                {
-                    "handle_token": dbus.String(req_tok),
-                    "session_handle_token": dbus.String(sess_tok),
-                }
+                self._to_dbus_dict(
+                    {
+                        "handle_token": req_tok,
+                        "session_handle_token": sess_tok,
+                    }
+                )
             ),
             req_tok,
         )
         self._session_path = str(res["session_handle"])
 
-        # 2. SelectDevices (keyboard + pointer, persistent restore token if available)
-        req_tok = self._make_handle_token("dev")
-        dev_opts: dict[str, Any] = {
-            "handle_token": dbus.String(req_tok),
-            "types": dbus.UInt32(DEVICE_KEYBOARD | DEVICE_POINTER),
-            "persist_mode": dbus.UInt32(PERSIST_MODE_PERSISTENT),
-        }
-        if use_restore_token:
-            saved_token = self.config.load_restore_token()
-            if saved_token:
-                dev_opts["restore_token"] = dbus.String(saved_token)
-                LOG.info("Reusing saved XDG portal restore token")
-        self._portal_call(
-            lambda: self._rd_iface.SelectDevices(dbus.ObjectPath(self._session_path), dev_opts),
-            req_tok,
-        )
+        # 2. SelectDevices (keyboard + pointer; persist_mode only on RemoteDesktop v2+)
+        rd_version = self._get_portal_version(REMOTEDESKTOP_IFACE)
+        persist = rd_version >= 2
+        saved_token = self.config.load_restore_token() if (persist and use_restore_token) else None
+        if saved_token:
+            LOG.info("Reusing saved XDG portal restore token")
 
-        # 3. SelectSources (monitor, embedded cursor)
+        req_tok = self._make_handle_token("dev")
+        dev_opts = build_select_devices_options(
+            req_tok,
+            persist=persist,
+            restore_token=saved_token,
+        )
+        try:
+            self._portal_call(
+                lambda: self._rd_iface.SelectDevices(
+                    dbus.ObjectPath(self._session_path),
+                    self._to_dbus_dict(dev_opts),
+                ),
+                req_tok,
+            )
+        except Exception as exc:
+            if not persist or "InvalidArgument" not in str(exc):
+                raise
+            LOG.warning("RemoteDesktop SelectDevices rejected persist_mode (%s); retrying without persistence", exc)
+            req_tok = self._make_handle_token("dev")
+            dev_opts = build_select_devices_options(req_tok, persist=False)
+            self._portal_call(
+                lambda: self._rd_iface.SelectDevices(
+                    dbus.ObjectPath(self._session_path),
+                    self._to_dbus_dict(dev_opts),
+                ),
+                req_tok,
+            )
+
+        # 3. SelectSources (monitor, embedded cursor; NO persist_mode on RemoteDesktop sessions)
         req_tok = self._make_handle_token("src")
-        src_opts: dict[str, Any] = {
-            "handle_token": dbus.String(req_tok),
-            "types": dbus.UInt32(SOURCE_MONITOR),
-            "multiple": dbus.Boolean(False),
-            "cursor_mode": dbus.UInt32(CURSOR_MODE_EMBEDDED),
-            "persist_mode": dbus.UInt32(PERSIST_MODE_PERSISTENT),
-        }
+        src_opts = build_select_sources_options(req_tok)
         self._portal_call(
-            lambda: self._sc_iface.SelectSources(dbus.ObjectPath(self._session_path), src_opts),
+            lambda: self._sc_iface.SelectSources(
+                dbus.ObjectPath(self._session_path),
+                self._to_dbus_dict(src_opts),
+            ),
             req_tok,
         )
 
@@ -202,7 +274,7 @@ class PortalBackend(DesktopBackend):
             lambda: self._rd_iface.Start(
                 dbus.ObjectPath(self._session_path),
                 dbus.String(""),
-                {"handle_token": dbus.String(req_tok)},
+                self._to_dbus_dict({"handle_token": req_tok}),
             ),
             req_tok,
             timeout=180.0,
@@ -259,7 +331,10 @@ class PortalBackend(DesktopBackend):
         self._logical_width = w
         self._logical_height = h
 
-        unix_fd = self._sc_iface.OpenPipeWireRemote(self._dbus.ObjectPath(self._session_path), {})
+        unix_fd = self._sc_iface.OpenPipeWireRemote(
+            self._dbus.ObjectPath(self._session_path),
+            self._dbus.Dictionary({}, signature="sv"),
+        )
         self._pw_fd = int(unix_fd.take())
         LOG.info("Opened PipeWire stream node_id=%d size=%dx%d", node_id, w, h)
 
@@ -386,7 +461,7 @@ class PortalBackend(DesktopBackend):
         self._safe_rd_call(
             lambda: self._rd_iface.NotifyPointerMotionAbsolute(
                 dbus.ObjectPath(self._session_path),
-                {},
+                dbus.Dictionary({}, signature="sv"),
                 dbus.UInt32(self._node_id),
                 dbus.Double(x),
                 dbus.Double(y),
@@ -398,7 +473,7 @@ class PortalBackend(DesktopBackend):
         self._safe_rd_call(
             lambda: self._rd_iface.NotifyPointerMotion(
                 dbus.ObjectPath(self._session_path),
-                {},
+                dbus.Dictionary({}, signature="sv"),
                 dbus.Double(dx),
                 dbus.Double(dy),
             )
@@ -409,7 +484,7 @@ class PortalBackend(DesktopBackend):
         self._safe_rd_call(
             lambda: self._rd_iface.NotifyPointerButton(
                 dbus.ObjectPath(self._session_path),
-                {},
+                dbus.Dictionary({}, signature="sv"),
                 dbus.Int32(button_code),
                 dbus.UInt32(1 if pressed else 0),
             )
@@ -421,7 +496,7 @@ class PortalBackend(DesktopBackend):
             self._safe_rd_call(
                 lambda: self._rd_iface.NotifyPointerAxisDiscrete(
                     dbus.ObjectPath(self._session_path),
-                    {},
+                    dbus.Dictionary({}, signature="sv"),
                     dbus.UInt32(0),  # vertical axis
                     dbus.Int32(dy),
                 )
@@ -430,7 +505,7 @@ class PortalBackend(DesktopBackend):
             self._safe_rd_call(
                 lambda: self._rd_iface.NotifyPointerAxisDiscrete(
                     dbus.ObjectPath(self._session_path),
-                    {},
+                    dbus.Dictionary({}, signature="sv"),
                     dbus.UInt32(1),  # horizontal axis
                     dbus.Int32(dx),
                 )
@@ -441,7 +516,7 @@ class PortalBackend(DesktopBackend):
         self._safe_rd_call(
             lambda: self._rd_iface.NotifyKeyboardKeysym(
                 dbus.ObjectPath(self._session_path),
-                {},
+                dbus.Dictionary({}, signature="sv"),
                 dbus.Int32(keysym),
                 dbus.UInt32(1 if pressed else 0),
             )
