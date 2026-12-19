@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WireDesk</string>
+    <string name="subtitle_vpn">Wayland Remote Desktop over WireGuard</string>
+    <string name="label_name">Profile name</string>
+    <string name="label_host">Host / WireGuard IP</string>
+    <string name="label_port">Port</string>
+    <string name="label_token">Auth token</string>
+    <string name="label_quality">Quality preset</string>
+    <string name="hint_name">Home PC</string>
+    <string name="hint_host">10.0.0.2</string>
+    <string name="hint_port">5909</string>
+    <string name="hint_token">Server token</string>
+    <string name="btn_connect">Connect</string>
+    <string name="btn_save">Save profile</string>
+    <string name="btn_delete">Delete</string>
+    <string name="saved_profiles">Saved hosts</string>
+    <string name="no_profiles">No saved hosts yet. Fill in the form above and tap Save profile.</string>
+    <string name="quality_low">Low (12 fps · 720p)</string>
+    <string name="quality_balanced">Balanced (20 fps · 1280p)</string>
+    <string name="quality_high">High (25 fps · 1920p)</string>
+    <string name="mode_touchpad">Touchpad</string>
+    <string name="mode_direct">Direct</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_authenticating">Authenticating…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="error_empty_host">Enter a host or WireGuard IP</string>
+    <string name="error_empty_token">Enter the server auth token</string>
+    <string name="error_invalid_port">Port must be between 1 and 65535</string>
+    <string name="hint_touch_gestures">Touchpad: drag to move · tap left-click · 2-finger tap right-click · 2-finger drag scroll · hold+drag select</string>
+</resources>
