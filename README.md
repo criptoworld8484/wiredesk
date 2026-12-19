@@ -75,9 +75,10 @@ Or copy `app-debug.apk` to your phone and open it to install.
 | Move cursor | 1-finger drag | Tap target |
 | Left click | 1-finger tap | 1-finger tap |
 | Right click | 2-finger tap (or `R-Clk` button) | Long press (or `R-Clk` button) |
-| Scroll | 2-finger vertical drag | — |
+| Zoom viewport | 2-finger pinch (up to `5x`) | 2-finger pinch (up to `5x`) |
+| Pan zoomed viewport | 2-finger drag (when zoomed) | 2-finger drag (when zoomed) |
+| Scroll | 2-finger vertical drag (at `1x`) | — |
 | Click & drag / select | Long press, then drag | — |
-| Zoom & pan viewport | — | 2-finger pinch / drag |
 
 Toolbar controls:
 - **Touchpad / Direct**: toggle input mode.
@@ -86,6 +87,7 @@ Toolbar controls:
 - **Fn**: toggle special keys bar (`Esc`, `Tab`, sticky `Ctrl`/`Alt`/`Super`, arrows, `Del`, `Home`, `End`, `PgUp`, `PgDn`, `Ctrl+C`, `Ctrl+V`, `Alt+Tab`).
 - **Q**: switch stream quality (`Low`, `Balanced`, `High`) on the fly.
 - **▲ / ☰**: collapse or expand the top bar for a full unobstructed screen.
+- **Disconnect**: always-visible red button pinned to the right side of the top bar (and on the connecting/error overlay).
 
 ---
 

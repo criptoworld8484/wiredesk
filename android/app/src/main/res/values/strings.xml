@@ -14,6 +14,7 @@
     <string name="btn_connect">Connect</string>
     <string name="btn_save">Save profile</string>
     <string name="btn_delete">Delete</string>
+    <string name="btn_disconnect">Disconnect</string>
     <string name="saved_profiles">Saved hosts</string>
     <string name="no_profiles">No saved hosts yet. Fill in the form above and tap Save profile.</string>
     <string name="quality_low">Low (12 fps · 720p)</string>
@@ -28,5 +29,5 @@
     <string name="error_empty_host">Enter a host or WireGuard IP</string>
     <string name="error_empty_token">Enter the server auth token</string>
     <string name="error_invalid_port">Port must be between 1 and 65535</string>
-    <string name="hint_touch_gestures">Touchpad: drag to move · tap left-click · 2-finger tap right-click · 2-finger drag scroll · hold+drag select</string>
+    <string name="hint_touch_gestures">Pinch to zoom (both modes) · Touchpad: drag move, tap click, 2-finger pan/scroll/right-click, hold+drag select</string>
 </resources>

@@ -35,6 +35,7 @@ class RemoteDesktopActivity : AppCompatActivity() {
     private lateinit var hudBar: View
     private lateinit var btnShowHud: MaterialButton
     private lateinit var btnMode: MaterialButton
+    private lateinit var btnResetZoom: MaterialButton
     private lateinit var specialKeysBar: View
     private lateinit var specialKeysRow: LinearLayout
 
@@ -63,6 +64,7 @@ class RemoteDesktopActivity : AppCompatActivity() {
         hudBar = findViewById(R.id.hudBar)
         btnShowHud = findViewById(R.id.btnShowHud)
         btnMode = findViewById(R.id.btnMode)
+        btnResetZoom = findViewById(R.id.btnResetZoom)
         specialKeysBar = findViewById(R.id.specialKeysBar)
         specialKeysRow = findViewById(R.id.specialKeysRow)
 
@@ -99,13 +101,25 @@ class RemoteDesktopActivity : AppCompatActivity() {
     }
 
     private fun wireToolbarButtons() {
+        remoteCanvas.onZoomChanged = { scale ->
+            if (scale > 1.02f) {
+                btnResetZoom.text = "%.1fx".format(scale)
+                btnResetZoom.visibility = View.VISIBLE
+            } else {
+                btnResetZoom.visibility = View.GONE
+            }
+        }
+
+        btnResetZoom.setOnClickListener {
+            remoteCanvas.resetZoom()
+        }
+
         btnMode.setOnClickListener {
             if (remoteCanvas.inputMode == RemoteCanvasView.InputMode.TOUCHPAD) {
                 remoteCanvas.inputMode = RemoteCanvasView.InputMode.DIRECT
                 btnMode.text = getString(R.string.mode_direct)
             } else {
                 remoteCanvas.inputMode = RemoteCanvasView.InputMode.TOUCHPAD
-                remoteCanvas.resetZoom()
                 btnMode.text = getString(R.string.mode_touchpad)
             }
         }
@@ -138,8 +152,17 @@ class RemoteDesktopActivity : AppCompatActivity() {
         }
 
         findViewById<MaterialButton>(R.id.btnDisconnect).setOnClickListener {
-            finish()
+            disconnectAndClose()
         }
+
+        findViewById<MaterialButton>(R.id.btnOverlayDisconnect).setOnClickListener {
+            disconnectAndClose()
+        }
+    }
+
+    private fun disconnectAndClose() {
+        client.disconnect()
+        finish()
     }
 
     private fun buildSpecialKeysBar() {

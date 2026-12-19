@@ -14,14 +14,18 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 /**
- * Displays the remote desktop stream with pinch-to-zoom and supports two input modes:
- * - Touchpad mode: 1-finger drag moves cursor relatively, tap=left click, 2-finger tap=right click,
- *   2-finger vertical drag=scroll, long-press+drag=left button drag.
- * - Direct touch mode: tap maps to normalized screen coordinates and clicks there, long-press=right click,
- *   2-finger pinch/pan zooms and pans the viewport.
+ * Displays the remote desktop stream with RealVNC-style pinch-to-zoom (up to 5x) and pan
+ * in both modes:
+ * - Touchpad mode: 1-finger drag moves cursor relatively, tap=left click, 2-finger pinch zooms,
+ *   2-finger drag pans when zoomed (or scrolls vertically at 1x), 2-finger tap=right click,
+ *   long-press+drag=left button drag.
+ * - Direct touch mode: tap maps to normalized screen coordinates and clicks there,
+ *   long-press=right click, 2-finger pinch/drag zooms and pans the viewport.
  */
 class RemoteCanvasView @JvmOverloads constructor(
     context: Context,
@@ -43,6 +47,13 @@ class RemoteCanvasView @JvmOverloads constructor(
 
     var inputListener: InputListener? = null
     var inputMode: InputMode = InputMode.TOUCHPAD
+    var onZoomChanged: ((Float) -> Unit)? = null
+
+    private enum class TwoFingerGesture {
+        UNDECIDED,
+        ZOOM_PAN,
+        SCROLL,
+    }
 
     private var frameBitmap: Bitmap? = null
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -52,10 +63,12 @@ class RemoteCanvasView @JvmOverloads constructor(
         strokeWidth = 4f
     }
 
+    private val baseMatrix = Matrix()
     private val drawMatrix = Matrix()
     private val inverseMatrix = Matrix()
     private val imageRect = RectF()
     private val viewRect = RectF()
+    private val baseRect = RectF()
 
     private var userScale = 1f
     private var panX = 0f
@@ -69,8 +82,12 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var downY = 0f
     private var lastX = 0f
     private var lastY = 0f
+    private var initialTwoFingerX = 0f
+    private var initialTwoFingerY = 0f
+    private var initialTwoFingerSpan = 0f
     private var lastTwoFingerY = 0f
     private var lastTwoFingerX = 0f
+    private var twoFingerGesture = TwoFingerGesture.UNDECIDED
     private var scrollAccumY = 0f
     private var movedBeyondSlop = false
     private var isDraggingLeft = false
@@ -82,17 +99,32 @@ class RemoteCanvasView @JvmOverloads constructor(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val factor = detector.scaleFactor
-                val next = (userScale * factor).coerceIn(1f, 4f)
-                val applied = next / userScale
-                userScale = next
-                panX = (panX - detector.focusX) * applied + detector.focusX
-                panY = (panY - detector.focusY) * applied + detector.focusY
-                if (userScale == 1f) {
-                    panX = 0f
-                    panY = 0f
+                if (twoFingerGesture == TwoFingerGesture.SCROLL) {
+                    return false
                 }
+                val factor = detector.scaleFactor
+                if (twoFingerGesture == TwoFingerGesture.UNDECIDED) {
+                    if (abs(factor - 1f) <= 0.015f) {
+                        return false
+                    }
+                    twoFingerGesture = TwoFingerGesture.ZOOM_PAN
+                }
+                val next = ViewportMath.applyPinchZoom(
+                    currentScale = userScale,
+                    scaleFactor = factor,
+                    panX = panX,
+                    panY = panY,
+                    focusX = detector.focusX,
+                    focusY = detector.focusY,
+                    minScale = 1f,
+                    maxScale = 5f,
+                )
+                userScale = next.scale
+                panX = next.panX
+                panY = next.panY
+                clampCurrentPan()
                 multiTouchMoved = true
+                onZoomChanged?.invoke(userScale)
                 invalidate()
                 return true
             }
@@ -127,7 +159,36 @@ class RemoteCanvasView @JvmOverloads constructor(
         userScale = 1f
         panX = 0f
         panY = 0f
+        onZoomChanged?.invoke(1f)
         invalidate()
+    }
+
+    private fun updateBaseRect(): Boolean {
+        val bmp = frameBitmap ?: return false
+        if (width <= 0 || height <= 0) return false
+        imageRect.set(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
+        viewRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        baseMatrix.reset()
+        baseMatrix.setRectToRect(imageRect, viewRect, Matrix.ScaleToFit.CENTER)
+        baseMatrix.mapRect(baseRect, imageRect)
+        return true
+    }
+
+    private fun clampCurrentPan() {
+        if (!updateBaseRect()) return
+        val clamped = ViewportMath.clampPan(
+            panX = panX,
+            panY = panY,
+            scale = userScale,
+            viewW = width.toFloat(),
+            viewH = height.toFloat(),
+            baseLeft = baseRect.left,
+            baseTop = baseRect.top,
+            baseRight = baseRect.right,
+            baseBottom = baseRect.bottom,
+        )
+        panX = clamped.x
+        panY = clamped.y
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -135,11 +196,10 @@ class RemoteCanvasView @JvmOverloads constructor(
         canvas.drawColor(Color.BLACK)
 
         val bmp = frameBitmap ?: return
-        imageRect.set(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
-        viewRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        if (!updateBaseRect()) return
 
-        drawMatrix.reset()
-        drawMatrix.setRectToRect(imageRect, viewRect, Matrix.ScaleToFit.CENTER)
+        clampCurrentPan()
+        drawMatrix.set(baseMatrix)
         drawMatrix.postScale(userScale, userScale)
         drawMatrix.postTranslate(panX, panY)
         drawMatrix.invert(inverseMatrix)
@@ -160,10 +220,11 @@ class RemoteCanvasView @JvmOverloads constructor(
         return nx to ny
     }
 
+    private fun twoFingerSpan(event: MotionEvent): Float =
+        hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (inputMode == InputMode.DIRECT) {
-            scaleDetector.onTouchEvent(event)
-        }
+        scaleDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -174,6 +235,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                 movedBeyondSlop = false
                 sawMultiTouch = false
                 multiTouchMoved = false
+                twoFingerGesture = TwoFingerGesture.UNDECIDED
                 isDraggingLeft = false
                 scrollAccumY = 0f
                 handler.postDelayed(longPressRunnable, longPressTimeout)
@@ -184,8 +246,12 @@ class RemoteCanvasView @JvmOverloads constructor(
                 handler.removeCallbacks(longPressRunnable)
                 sawMultiTouch = true
                 if (event.pointerCount == 2) {
-                    lastTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
-                    lastTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
+                    initialTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
+                    initialTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
+                    initialTwoFingerSpan = twoFingerSpan(event)
+                    lastTwoFingerX = initialTwoFingerX
+                    lastTwoFingerY = initialTwoFingerY
+                    twoFingerGesture = TwoFingerGesture.UNDECIDED
                 }
                 return true
             }
@@ -196,22 +262,46 @@ class RemoteCanvasView @JvmOverloads constructor(
                     val cy = (event.getY(0) + event.getY(1)) / 2f
                     val dx = cx - lastTwoFingerX
                     val dy = cy - lastTwoFingerY
-                    if (hypot(dx, dy) > 4f) {
+                    val spanDelta = abs(twoFingerSpan(event) - initialTwoFingerSpan)
+
+                    if (twoFingerGesture == TwoFingerGesture.UNDECIDED) {
+                        if (spanDelta > 24f || (scaleDetector.isInProgress && abs(scaleDetector.scaleFactor - 1f) > 0.015f)) {
+                            twoFingerGesture = TwoFingerGesture.ZOOM_PAN
+                        } else if (hypot(cx - initialTwoFingerX, cy - initialTwoFingerY) > touchSlop) {
+                            twoFingerGesture =
+                                if (userScale > 1.01f || inputMode == InputMode.DIRECT) {
+                                    TwoFingerGesture.ZOOM_PAN
+                                } else {
+                                    TwoFingerGesture.SCROLL
+                                }
+                        }
+                    }
+
+                    if (hypot(dx, dy) > 4f || spanDelta > 24f) {
                         multiTouchMoved = true
                     }
-                    if (inputMode == InputMode.TOUCHPAD) {
-                        scrollAccumY += dy
-                        val stepPx = 36f
-                        val steps = (scrollAccumY / stepPx).toInt()
-                        if (steps != 0) {
-                            scrollAccumY -= steps * stepPx
-                            inputListener?.onScroll(0, steps)
+
+                    when (twoFingerGesture) {
+                        TwoFingerGesture.ZOOM_PAN -> {
+                            if (userScale > 1.01f) {
+                                panX += dx
+                                panY += dy
+                                clampCurrentPan()
+                                invalidate()
+                            }
                         }
-                    } else if (userScale > 1f) {
-                        panX += dx
-                        panY += dy
-                        invalidate()
+                        TwoFingerGesture.SCROLL -> {
+                            scrollAccumY += dy
+                            val stepPx = 36f
+                            val steps = (scrollAccumY / stepPx).toInt()
+                            if (steps != 0) {
+                                scrollAccumY -= steps * stepPx
+                                inputListener?.onScroll(0, steps)
+                            }
+                        }
+                        TwoFingerGesture.UNDECIDED -> Unit
                     }
+
                     lastTwoFingerX = cx
                     lastTwoFingerY = cy
                     return true
@@ -228,7 +318,8 @@ class RemoteCanvasView @JvmOverloads constructor(
                     }
                 }
                 if (inputMode == InputMode.TOUCHPAD && (movedBeyondSlop || isDraggingLeft)) {
-                    inputListener?.onMoveRel(dx * 1.4f, dy * 1.4f)
+                    val sensitivity = 1.4f / sqrt(userScale)
+                    inputListener?.onMoveRel(dx * sensitivity, dy * sensitivity)
                     if (dragIndicatorActive) {
                         invalidate()
                     }
@@ -249,6 +340,7 @@ class RemoteCanvasView @JvmOverloads constructor(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(longPressRunnable)
+                twoFingerGesture = TwoFingerGesture.UNDECIDED
                 if (isDraggingLeft) {
                     isDraggingLeft = false
                     dragIndicatorActive = false
