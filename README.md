@@ -14,7 +14,7 @@ Simple, fast, zero-dependency remote desktop server for Debian / Pop!_OS **Wayla
 
 ### Option A: Install the `.deb` package (recommended — autostart + status bar icon)
 ```bash
-sudo apt install ./dist/wiredesk_0.1.0_all.deb
+sudo apt install ./dist/wiredesk_0.1.1_all.deb
 ```
 Once installed:
 - WireDesk starts automatically at login (`/etc/xdg/autostart/wiredesk.desktop`) and shows a minimalist icon in the status bar near the clock (`StatusNotifierItem` + `DBusMenu`):

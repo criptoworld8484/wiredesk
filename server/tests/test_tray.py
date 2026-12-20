@@ -18,10 +18,13 @@ from wiredesk_server.tray import (
     ICON_PAUSED,
     ICON_READY,
     ICONS_DIR,
+    MENU_ID_COPY_TOKEN,
     MENU_ID_TOGGLE_SERVER,
     TrayState,
     acquire_instance_lock,
+    build_dbusmenu_node,
     build_menu_items,
+    build_sni_properties,
     png_to_sni_pixmap,
 )
 from wiredesk_server.ws import OPCODE_TEXT
@@ -82,6 +85,47 @@ class TrayHelpersTest(unittest.TestCase):
             self.assertIsNotNone(third)
             assert third is not None
             third.close()
+
+    def test_dbusmenu_node_marshals_over_wire(self) -> None:
+        import dbus
+        import dbus.lowlevel
+
+        state = TrayState(running=True, client_count=0, port=5909, ips=["wg0: 10.0.0.2"])
+        root = build_dbusmenu_node(state, parent_id=0)
+        msg = dbus.lowlevel.SignalMessage("/MenuBar", "com.canonical.dbusmenu", "TestLayout")
+        msg.append(dbus.UInt32(1), root, signature="u(ia{sv}av)")
+        revision, node = msg.get_args_list()
+        self.assertEqual(int(revision), 1)
+        self.assertEqual(int(node[0]), 0)
+        self.assertEqual(str(node[1]["children-display"]), "submenu")
+        labels = [str(child[1]["label"]) for child in node[2] if "label" in child[1]]
+        self.assertIn("Copy Auth Token", labels)
+        self.assertIn("Stop Server", labels)
+        self.assertIn("Quit", labels)
+
+        # Single child node lookup
+        item_node = build_dbusmenu_node(state, parent_id=MENU_ID_COPY_TOKEN)
+        msg2 = dbus.lowlevel.SignalMessage("/MenuBar", "com.canonical.dbusmenu", "TestItem")
+        msg2.append(dbus.UInt32(1), item_node, signature="u(ia{sv}av)")
+        _, unpacked_item = msg2.get_args_list()
+        self.assertEqual(int(unpacked_item[0]), MENU_ID_COPY_TOKEN)
+        self.assertEqual(str(unpacked_item[1]["label"]), "Copy Auth Token")
+
+    def test_sni_properties_marshal_over_wire(self) -> None:
+        import dbus
+        import dbus.lowlevel
+
+        state = TrayState(running=True, client_count=1, port=5909, ips=["wg0: 10.0.0.2"])
+        pix = [png_to_sni_pixmap(ICONS_DIR / "wiredesk-tray-connected-22.png")]
+        props = dbus.Dictionary(build_sni_properties(state, pix), signature="sv")
+        msg = dbus.lowlevel.SignalMessage("/StatusNotifierItem", "org.kde.StatusNotifierItem", "TestProps")
+        msg.append(props, signature="a{sv}")
+        (unpacked,) = msg.get_args_list()
+        self.assertEqual(str(unpacked["Id"]), "wiredesk")
+        self.assertEqual(str(unpacked["Menu"]), "/MenuBar")
+        self.assertTrue(bool(unpacked["ItemIsMenu"]))
+        self.assertEqual(len(unpacked["IconPixmap"]), 1)
+        self.assertEqual(str(unpacked["ToolTip"][2]), "WireDesk")
 
 
 class ServerClientsCallbackTest(unittest.IsolatedAsyncioTestCase):

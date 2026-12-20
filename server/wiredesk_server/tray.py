@@ -119,6 +119,110 @@ def build_menu_items(state: TrayState) -> list[MenuItemSpec]:
     ]
 
 
+def _dbus_menu_item_props(dbus: Any, spec: MenuItemSpec) -> Any:
+    if spec.is_separator:
+        return dbus.Dictionary({"type": dbus.String("separator")}, signature="sv")
+    return dbus.Dictionary(
+        {
+            "label": dbus.String(spec.label),
+            "enabled": dbus.Boolean(spec.enabled),
+            "visible": dbus.Boolean(True),
+        },
+        signature="sv",
+    )
+
+
+def build_dbusmenu_node(state: TrayState, parent_id: int = 0) -> Any:
+    """Build a dbus-python DBusMenu layout node ready for GetLayout marshalling.
+
+    NOTE: dbus-python has no dbus.types.Variant class; wrap child structs inside
+    an 'av' array using variant_level=1 on dbus.Struct directly.
+    """
+    import dbus
+
+    items = build_menu_items(state)
+    if parent_id == 0:
+        children = [
+            dbus.Struct(
+                (
+                    dbus.Int32(spec.item_id),
+                    _dbus_menu_item_props(dbus, spec),
+                    dbus.Array([], signature="v"),
+                ),
+                signature="ia{sv}av",
+                variant_level=1,
+            )
+            for spec in items
+        ]
+        root_props = dbus.Dictionary(
+            {"children-display": dbus.String("submenu")},
+            signature="sv",
+        )
+        return dbus.Struct(
+            (
+                dbus.Int32(0),
+                root_props,
+                dbus.Array(children, signature="v"),
+            ),
+            signature="ia{sv}av",
+        )
+
+    for spec in items:
+        if spec.item_id == parent_id:
+            return dbus.Struct(
+                (
+                    dbus.Int32(spec.item_id),
+                    _dbus_menu_item_props(dbus, spec),
+                    dbus.Array([], signature="v"),
+                ),
+                signature="ia{sv}av",
+            )
+
+    return dbus.Struct(
+        (
+            dbus.Int32(parent_id),
+            dbus.Dictionary({}, signature="sv"),
+            dbus.Array([], signature="v"),
+        ),
+        signature="ia{sv}av",
+    )
+
+
+def build_sni_properties(state: TrayState, pixmaps: list[tuple[int, int, bytes]]) -> dict[str, Any]:
+    """Build org.kde.StatusNotifierItem property map with exact dbus-python signatures."""
+    import dbus
+
+    icon_name = state.icon_name
+    pixmap_entries = [
+        dbus.Struct(
+            (dbus.Int32(w), dbus.Int32(h), dbus.ByteArray(argb)),
+            signature="iiay",
+        )
+        for w, h, argb in pixmaps
+    ]
+    return {
+        "Category": dbus.String("ApplicationStatus"),
+        "Id": dbus.String("wiredesk"),
+        "Title": dbus.String("WireDesk"),
+        "Status": dbus.String("Active"),
+        "WindowId": dbus.UInt32(0),
+        "IconName": dbus.String(icon_name),
+        "IconThemePath": dbus.String(str(HICOLOR_DIR)),
+        "IconPixmap": dbus.Array(pixmap_entries, signature="(iiay)"),
+        "ItemIsMenu": dbus.Boolean(True),
+        "Menu": dbus.ObjectPath(DBUSMENU_OBJ_PATH),
+        "ToolTip": dbus.Struct(
+            (
+                dbus.String(icon_name),
+                dbus.Array([], signature="(iiay)"),
+                dbus.String("WireDesk"),
+                dbus.String(state.status_label),
+            ),
+            signature="sa(iiay)ss",
+        ),
+    }
+
+
 def png_to_sni_pixmap(png_path: Path) -> tuple[int, int, bytes]:
     """Load a PNG and convert it to SNI IconPixmap format (width, height, ARGB32 big-endian)."""
     with Image.open(png_path) as img:
@@ -461,51 +565,13 @@ class TrayApp:
                 super().__init__(bus_name_obj, DBUSMENU_OBJ_PATH)
                 self._revision = 1
 
-            def _item_props(self, spec: MenuItemSpec) -> Any:
-                if spec.is_separator:
-                    return dbus.Dictionary({"type": dbus.String("separator")}, signature="sv")
-                return dbus.Dictionary(
-                    {
-                        "label": dbus.String(spec.label),
-                        "enabled": dbus.Boolean(spec.enabled),
-                        "visible": dbus.Boolean(True),
-                    },
-                    signature="sv",
-                )
-
-            def _build_root_node(self) -> Any:
-                children = []
-                for spec in build_menu_items(app.state):
-                    children.append(
-                        dbus.Struct(
-                            (
-                                dbus.Int32(spec.item_id),
-                                self._item_props(spec),
-                                dbus.Array([], signature="v"),
-                            ),
-                            signature="ia{sv}av",
-                        )
-                    )
-                root_props = dbus.Dictionary(
-                    {"children-display": dbus.String("submenu")},
-                    signature="sv",
-                )
-                return dbus.Struct(
-                    (
-                        dbus.Int32(0),
-                        root_props,
-                        dbus.Array([dbus.types.Variant(c, variant_level=1) for c in children], signature="v"),
-                    ),
-                    signature="ia{sv}av",
-                )
-
             def bump_layout(self) -> None:
                 self._revision += 1
                 self.LayoutUpdated(dbus.UInt32(self._revision), dbus.Int32(0))
 
             @dbus.service.method(DBUSMENU_IFACE, in_signature="iias", out_signature="u(ia{sv}av)")
-            def GetLayout(self, _parent_id: int, _depth: int, _prop_names: Any) -> Any:
-                return (dbus.UInt32(self._revision), self._build_root_node())
+            def GetLayout(self, parent_id: int, _depth: int, _prop_names: Any) -> Any:
+                return (dbus.UInt32(self._revision), build_dbusmenu_node(app.state, int(parent_id)))
 
             @dbus.service.method(DBUSMENU_IFACE, in_signature="aias", out_signature="a(ia{sv})")
             def GetGroupProperties(self, ids: Any, _prop_names: Any) -> Any:
@@ -513,27 +579,44 @@ class TrayApp:
                 out = []
                 for spec in build_menu_items(app.state):
                     if wanted is None or spec.item_id in wanted:
-                        out.append(dbus.Struct((dbus.Int32(spec.item_id), self._item_props(spec)), signature="ia{sv}"))
+                        out.append(
+                            dbus.Struct(
+                                (dbus.Int32(spec.item_id), _dbus_menu_item_props(dbus, spec)),
+                                signature="ia{sv}",
+                            )
+                        )
                 return dbus.Array(out, signature="(ia{sv})")
 
             @dbus.service.method(DBUSMENU_IFACE, in_signature="is", out_signature="v")
             def GetProperty(self, item_id: int, prop_name: str) -> Any:
                 for spec in build_menu_items(app.state):
                     if spec.item_id == int(item_id):
-                        props = self._item_props(spec)
+                        props = _dbus_menu_item_props(dbus, spec)
                         return props.get(str(prop_name), dbus.String(""))
                 return dbus.String("")
 
             @dbus.service.method(DBUSMENU_IFACE, in_signature="isvu", out_signature="")
             def Event(self, item_id: int, event_id: str, _data: Any, _timestamp: int) -> None:
                 if str(event_id) == "clicked":
-                    app._glib.idle_add(lambda: (app._on_menu_action(int(item_id)), False)[1])
+                    target_id = int(item_id)
+                    app._glib.idle_add(lambda: (app._on_menu_action(target_id), False)[1])
+
+            @dbus.service.method(DBUSMENU_IFACE, in_signature="a(isvu)", out_signature="ai")
+            def EventGroup(self, events: Any) -> Any:
+                for item_id, event_id, _data, _timestamp in events:
+                    if str(event_id) == "clicked":
+                        target_id = int(item_id)
+                        app._glib.idle_add(lambda tid=target_id: (app._on_menu_action(tid), False)[1])
+                return dbus.Array([], signature="i")
 
             @dbus.service.method(DBUSMENU_IFACE, in_signature="i", out_signature="b")
             def AboutToShow(self, _item_id: int) -> bool:
-                app.state.ips = detect_local_ips()
-                self.bump_layout()
-                return True
+                ips = detect_local_ips()
+                if ips != app.state.ips:
+                    app.state.ips = ips
+                    self.bump_layout()
+                    return True
+                return False
 
             @dbus.service.signal(DBUSMENU_IFACE, signature="ui")
             def LayoutUpdated(self, revision: int, parent: int) -> None:
@@ -564,40 +647,8 @@ class TrayApp:
             def __init__(self, bus_name_obj: Any) -> None:
                 super().__init__(bus_name_obj, SNI_OBJ_PATH)
 
-            def _pixmap_array(self) -> Any:
-                entries = []
-                for w, h, argb in app._load_pixmaps(app.state.icon_name):
-                    entries.append(
-                        dbus.Struct(
-                            (dbus.Int32(w), dbus.Int32(h), dbus.ByteArray(argb)),
-                            signature="(iiay)",
-                        )
-                    )
-                return dbus.Array(entries, signature="(iiay)")
-
             def _all_props(self) -> dict[str, Any]:
-                icon_name = app.state.icon_name
-                return {
-                    "Category": dbus.String("ApplicationStatus"),
-                    "Id": dbus.String("wiredesk"),
-                    "Title": dbus.String("WireDesk"),
-                    "Status": dbus.String("Active"),
-                    "WindowId": dbus.UInt32(0),
-                    "IconName": dbus.String(icon_name),
-                    "IconThemePath": dbus.String(str(HICOLOR_DIR)),
-                    "IconPixmap": self._pixmap_array(),
-                    "ItemIsMenu": dbus.Boolean(True),
-                    "Menu": dbus.ObjectPath(DBUSMENU_OBJ_PATH),
-                    "ToolTip": dbus.Struct(
-                        (
-                            dbus.String(icon_name),
-                            dbus.Array([], signature="(iiay)"),
-                            dbus.String("WireDesk"),
-                            dbus.String(app.state.status_label),
-                        ),
-                        signature="(sa(iiay)ss)",
-                    ),
-                }
+                return build_sni_properties(app.state, app._load_pixmaps(app.state.icon_name))
 
             def emit_updated(self) -> None:
                 self.NewIcon()
