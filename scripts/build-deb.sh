@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.1"
+VERSION="0.1.2"
 PKG_NAME="wiredesk"
 ARCH="all"
 DIST_DIR="${ROOT_DIR}/dist"
@@ -23,6 +23,7 @@ install -d "${STAGE_DIR}/etc/xdg/autostart"
 install -d "${STAGE_DIR}/usr/share/applications"
 install -d "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps"
 install -d "${STAGE_DIR}/usr/share/icons/hicolor/scalable/status"
+install -d "${STAGE_DIR}/lib/udev/rules.d"
 
 # Python server package (excluding __pycache__ / *.pyc)
 cp -r "${ROOT_DIR}/server/wiredesk_server" "${STAGE_DIR}/usr/lib/wiredesk/wiredesk_server"
@@ -62,7 +63,8 @@ for size in 22 32 48; do
     done
 done
 
-# Maintainer scripts
+# Maintainer scripts and udev rule
+install -m 0644 "${ROOT_DIR}/packaging/deb/99-wiredesk-uinput.rules" "${STAGE_DIR}/lib/udev/rules.d/99-wiredesk-uinput.rules"
 install -m 0755 "${ROOT_DIR}/packaging/deb/postinst" "${STAGE_DIR}/DEBIAN/postinst"
 install -m 0755 "${ROOT_DIR}/packaging/deb/postrm" "${STAGE_DIR}/DEBIAN/postrm"
 
@@ -76,7 +78,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: python3 (>= 3.10), python3-dbus, python3-gi, python3-pil, gir1.2-gtk-3.0, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, xdg-desktop-portal
+Depends: python3 (>= 3.10), python3-dbus, python3-gi, python3-pil, gir1.2-gtk-3.0, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, libxkbcommon0, xdg-desktop-portal
 Maintainer: WireDesk <wiredesk@localhost>
 Description: Lightweight Wayland/COSMIC remote desktop server with tray icon
  WireDesk provides a simple, fast, zero-pip-dependency remote desktop server

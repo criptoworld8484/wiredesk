@@ -14,7 +14,7 @@ Simple, fast, zero-dependency remote desktop server for Debian / Pop!_OS **Wayla
 
 ### Option A: Install the `.deb` package (recommended — autostart + status bar icon)
 ```bash
-sudo apt install ./dist/wiredesk_0.1.1_all.deb
+sudo apt install ./dist/wiredesk_0.1.2_all.deb
 ```
 Once installed:
 - WireDesk starts automatically at login (`/etc/xdg/autostart/wiredesk.desktop`) and shows a minimalist icon in the status bar near the clock (`StatusNotifierItem` + `DBusMenu`):
@@ -43,8 +43,21 @@ On startup, the server:
 ./server/run.sh --show-token                 # Print current token
 ./server/run.sh --reset-token                # Rotate auth token
 ./server/run.sh --port 5909 --fps 20 --quality 70 --max-width 1280
+./server/run.sh --input-backend auto         # auto | uinput | portal (default: auto)
+./server/run.sh --xkb-layout es:winkeys      # Override keyboard layout for /dev/uinput
 ./server/run.sh --mock                       # Synthetic test frames (no portal required)
 ```
+
+### Lock-screen password input (`/dev/uinput`)
+On Wayland/COSMIC, the lock screen (`cosmic-greeter` / `ext-session-lock-v1`) blocks keyboard injection from the user-session `RemoteDesktop` portal. WireDesk therefore prefers `/dev/uinput` (in `auto` mode) so the compositor treats remote input as a real keyboard/mouse and lets you type your password to unlock the session.
+
+The `.deb` package installs the udev rule automatically. If you run directly from source, install the rule once and reload udev:
+```bash
+sudo install -m 0644 packaging/deb/99-wiredesk-uinput.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
+sudo usermod -aG input "$USER"   # log out/in once if /dev/uinput is not yet writable
+```
+You can also pass `--input-backend portal` to disable `/dev/uinput` (lock-screen typing will not work), or `--xkb-layout` (for example `es:winkeys` or `us`) if auto-detection from COSMIC / `/etc/default/keyboard` does not match your layout.
 
 ### Restrict firewall access to WireGuard only
 WireDesk uses plaintext WebSocket (`ws://`) because WireGuard already encrypts the tunnel. Do **not** expose port `5909` to the public internet:
