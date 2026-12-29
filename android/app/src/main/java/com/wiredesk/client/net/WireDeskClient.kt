@@ -13,11 +13,14 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -46,7 +49,31 @@ class WireDeskClient(
     private val pendingFrame = AtomicReference<ByteArray?>(null)
     private val pingScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
+    private val noDelaySocketFactory = object : SocketFactory() {
+        private val delegate = SocketFactory.getDefault()
+
+        private fun configure(socket: Socket): Socket {
+            socket.tcpNoDelay = true
+            return socket
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     private val okHttp = OkHttpClient.Builder()
+        .socketFactory(noDelaySocketFactory)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)

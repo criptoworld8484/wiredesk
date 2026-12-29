@@ -26,6 +26,10 @@ class KeyboardBridgeEditText @JvmOverloads constructor(
     var keyboardListener: KeyboardListener? = null
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.imeOptions =
+            EditorInfo.IME_ACTION_NONE or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN
         val base = super.onCreateInputConnection(outAttrs)
         return BridgeInputConnection(base)
     }
@@ -52,6 +56,11 @@ class KeyboardBridgeEditText @JvmOverloads constructor(
             return true
         }
 
+        override fun performEditorAction(editorAction: Int): Boolean {
+            keyboardListener?.onSpecialKey(KeySyms.RETURN)
+            return true
+        }
+
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 when (event.keyCode) {
@@ -63,7 +72,7 @@ class KeyboardBridgeEditText @JvmOverloads constructor(
                         keyboardListener?.onSpecialKey(KeySyms.DELETE)
                         return true
                     }
-                    KeyEvent.KEYCODE_ENTER -> {
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                         keyboardListener?.onSpecialKey(KeySyms.RETURN)
                         return true
                     }
