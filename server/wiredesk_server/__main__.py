@@ -55,6 +55,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help=f"Maximum encoded frame width ({MIN_MAX_WIDTH}..{MAX_MAX_WIDTH})",
     )
+    parser.add_argument(
+        "--input-backend",
+        choices=["auto", "uinput", "portal"],
+        help="Input injection backend (default: auto; tries /dev/uinput for lock-screen support)",
+    )
+    parser.add_argument(
+        "--xkb-layout",
+        help="Override keyboard layout for /dev/uinput (e.g. 'es' or 'es:winkeys')",
+    )
     parser.add_argument("--token", help="Override auth token for this run (not persisted)")
     parser.add_argument("--show-token", action="store_true", help="Print the saved auth token and exit")
     parser.add_argument(
@@ -131,6 +140,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.quality = clamp_int(args.quality, MIN_QUALITY, MAX_QUALITY)
     if args.max_width is not None:
         cfg.max_width = clamp_int(args.max_width, MIN_MAX_WIDTH, MAX_MAX_WIDTH)
+    if args.input_backend:
+        cfg.input_backend = args.input_backend
+    if args.xkb_layout:
+        cfg.xkb_layout = args.xkb_layout
     if args.token:
         cfg.token = args.token
 

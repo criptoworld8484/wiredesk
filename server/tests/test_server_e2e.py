@@ -139,6 +139,33 @@ class ServerE2ETest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("key", ord("ñ"), False), events)
         self.assertIn(("settings", 10, 80, 800), events)
 
+    async def test_streaming_active_toggles_with_clients(self) -> None:
+        toggles: list[bool] = []
+        orig = self.backend.set_streaming_active
+
+        def _spy(active: bool) -> None:
+            toggles.append(active)
+            orig(active)
+
+        self.backend.set_streaming_active = _spy  # type: ignore[method-assign]
+        port = self.server.bound_port
+        reader, writer, _ = await _client_handshake(port)
+        writer.write(_client_frame(OPCODE_TEXT, json.dumps({"type": "auth", "token": self.cfg.token}).encode()))
+        await writer.drain()
+        op, payload = await _read_server_frame(reader)
+        self.assertEqual(op, OPCODE_TEXT)
+        self.assertEqual(json.loads(payload.decode())["type"], "auth_ok")
+        self.assertEqual(toggles, [True])
+
+        writer.close()
+        await writer.wait_closed()
+        for _ in range(20):
+            if len(toggles) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(toggles, [True, False])
+        self.assertIsNone(self.server._latest_frame)
+
 
 if __name__ == "__main__":
     unittest.main()

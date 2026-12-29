@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import logging
+import socket
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -213,6 +214,13 @@ class WireDeskServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         try:
             ws = await WebSocketConnection.accept(reader, writer)
         except (WebSocketError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
@@ -242,8 +250,11 @@ class WireDeskServer:
             )
 
             session = _ClientSession(ws)
+            was_empty = len(self._clients) == 0
             self._clients.add(session)
             session.start()
+            if was_empty:
+                self.backend.set_streaming_active(True)
             self._notify_clients_changed()
             if self._latest_frame is not None:
                 session.offer_frame(self._latest_frame)
@@ -268,6 +279,9 @@ class WireDeskServer:
             if session is not None:
                 self._clients.discard(session)
                 await session.close()
+                if not self._clients:
+                    self._latest_frame = None
+                    self.backend.set_streaming_active(False)
                 self._notify_clients_changed()
                 LOG.info("Client disconnected from %s (active=%d)", ws.peer_ip, len(self._clients))
             else:

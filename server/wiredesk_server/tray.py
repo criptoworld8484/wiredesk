@@ -391,7 +391,7 @@ class _ServerRunner:
         else:
             from .portal import PortalBackend
 
-            backend = PortalBackend(self.config)
+            backend = PortalBackend(self.config, use_external_glib_loop=True)
 
         def _on_clients(count: int) -> None:
             self._on_state_change(True, count, None)
@@ -718,7 +718,7 @@ class TrayApp:
 
         import dbus
         import dbus.service
-        from dbus.mainloop.glib import DBusGMainLoop
+        from dbus.mainloop.glib import DBusGMainLoop, threads_init
         import gi
 
         try:
@@ -731,6 +731,7 @@ class TrayApp:
 
         from gi.repository import GLib
 
+        threads_init()
         DBusGMainLoop(set_as_default=True)
         self._dbus = dbus
         self._glib = GLib

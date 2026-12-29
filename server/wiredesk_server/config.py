@@ -13,6 +13,8 @@ DEFAULT_PORT = 5909
 DEFAULT_FPS = 20
 DEFAULT_QUALITY = 70
 DEFAULT_MAX_WIDTH = 1280
+DEFAULT_INPUT_BACKEND = "auto"
+VALID_INPUT_BACKENDS = ("auto", "uinput", "portal")
 
 
 def default_config_dir() -> Path:
@@ -44,6 +46,8 @@ class ServerConfig:
     fps: int = DEFAULT_FPS
     quality: int = DEFAULT_QUALITY
     max_width: int = DEFAULT_MAX_WIDTH
+    input_backend: str = DEFAULT_INPUT_BACKEND
+    xkb_layout: str = ""
     config_dir: Path | None = None
 
     def __post_init__(self) -> None:
@@ -68,6 +72,8 @@ class ServerConfig:
             "fps": self.fps,
             "quality": self.quality,
             "max_width": self.max_width,
+            "input_backend": self.input_backend,
+            "xkb_layout": self.xkb_layout,
         }
         _write_secret_file(self.config_path, json.dumps(payload, indent=2) + "\n")
 
@@ -112,6 +118,10 @@ def load_or_create_config(
         token = generate_token()
         dirty = True
 
+    raw_input_backend = str(data.get("input_backend") or DEFAULT_INPUT_BACKEND).strip().lower()
+    input_backend = raw_input_backend if raw_input_backend in VALID_INPUT_BACKENDS else DEFAULT_INPUT_BACKEND
+    xkb_layout = str(data.get("xkb_layout") or "").strip()
+
     cfg = ServerConfig(
         host=str(data.get("host") or DEFAULT_HOST),
         port=int(data.get("port") or DEFAULT_PORT),
@@ -119,6 +129,8 @@ def load_or_create_config(
         fps=int(data.get("fps") or DEFAULT_FPS),
         quality=int(data.get("quality") or DEFAULT_QUALITY),
         max_width=int(data.get("max_width") or DEFAULT_MAX_WIDTH),
+        input_backend=input_backend,
+        xkb_layout=xkb_layout,
         config_dir=cfg_dir,
     )
     if dirty:

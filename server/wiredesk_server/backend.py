@@ -44,6 +44,9 @@ class DesktopBackend(ABC):
     def pointer_scroll(self, dx: int, dy: int) -> None:
         """Emit discrete pointer scroll steps."""
 
+    def set_streaming_active(self, active: bool) -> None:
+        """Pause or resume heavy frame encoding when client count toggles."""
+
     @abstractmethod
     def keyboard_keysym(self, keysym: int, pressed: bool) -> None:
         """Press or release an X11 keysym."""
