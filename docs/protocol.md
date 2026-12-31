@@ -111,3 +111,11 @@ Server responds:
 ```json
 {"type": "pong", "ts": 1700000000000}
 ```
+
+### Video Flow Control (`frame_ack`)
+After receiving and decoding each binary video frame, the client SHOULD send:
+```json
+{"type": "frame_ack", "seq": 42}
+```
+- `seq`: unsigned 32-bit sequence number from the binary frame header.
+- The server caps unacknowledged in-flight frames to `2` per client (`MAX_IN_FLIGHT_FRAMES = 2`), always keeping only the newest unsent frame (drop-oldest), to eliminate TCP/VPN bufferbloat latency. If no `frame_ack` arrives within `1.0s`, the window resets automatically so legacy clients never stall.

@@ -78,6 +78,14 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(msg_low["quality"], MAX_QUALITY)
         self.assertEqual(msg_low["max_width"], MIN_MAX_WIDTH)
 
+    def test_parse_frame_ack(self) -> None:
+        msg = parse_client_message(json.dumps({"type": "frame_ack", "seq": 42}))
+        self.assertEqual(msg, {"type": "frame_ack", "seq": 42})
+        with self.assertRaises(ValueError):
+            parse_client_message(json.dumps({"type": "frame_ack", "seq": -1}))
+        with self.assertRaises(ValueError):
+            parse_client_message(json.dumps({"type": "frame_ack", "seq": 0x100000000}))
+
     def test_parse_rejects_invalid_inputs(self) -> None:
         invalid_payloads = [
             "not json",

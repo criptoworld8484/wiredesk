@@ -91,17 +91,39 @@ class PortalHelpersTest(unittest.TestCase):
             self.assertIsNotNone(backend._dbus)
             self.assertIsNotNone(backend._glib)
 
-    def test_build_pipeline_description_includes_valve_videorate_and_leaky_queue(self) -> None:
+    def test_build_pipeline_description_includes_valve_and_leaky_queue(self) -> None:
         desc = build_pipeline_description(pw_fd=7, node_id=42, fps=20, quality=70, initial_drop=True)
-        self.assertIn("pipewiresrc fd=7 path=42", desc)
+        self.assertIn("pipewiresrc fd=7 path=42 do-timestamp=true keepalive-time=100", desc)
         self.assertIn("valve name=capture_valve drop=true", desc)
-        self.assertIn("videorate name=rate drop-only=true max-rate=20", desc)
-        self.assertIn("queue max-size-buffers=1 leaky=downstream", desc)
+        self.assertNotIn("videorate", desc)
+        self.assertIn("queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 leaky=downstream", desc)
         self.assertIn("jpegenc name=enc quality=70", desc)
 
         active_desc = build_pipeline_description(pw_fd=7, node_id=42, fps=30, quality=80, initial_drop=False)
         self.assertIn("valve name=capture_valve drop=false", active_desc)
-        self.assertIn("max-rate=30", active_desc)
+
+    def test_rate_probe_limits_fps_and_resets_on_activation(self) -> None:
+        class _FakePadProbeReturn:
+            DROP = 0
+            OK = 1
+
+        class _FakeGst:
+            PadProbeReturn = _FakePadProbeReturn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_or_create_config(Path(tmp))
+            backend = PortalBackend(cfg, use_external_glib_loop=True)
+            backend._gst = _FakeGst
+            backend.fps = 20  # 50ms interval
+            backend._last_capture_ts = 0.0
+
+            self.assertEqual(backend._on_rate_probe(None, None), _FakePadProbeReturn.OK)
+            # Immediate second frame must be dropped before videoconvert/jpegenc
+            self.assertEqual(backend._on_rate_probe(None, None), _FakePadProbeReturn.DROP)
+            # Reactivating stream resets timestamp so the first frame after reconnect passes immediately
+            backend.set_streaming_active(True)
+            self.assertEqual(backend._last_capture_ts, 0.0)
+            self.assertEqual(backend._on_rate_probe(None, None), _FakePadProbeReturn.OK)
 
     def test_external_glib_loop_skips_thread_and_valve_toggles(self) -> None:
         class _FakeValve:

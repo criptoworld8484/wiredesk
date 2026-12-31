@@ -109,9 +109,10 @@ class UInputDriver:
 
         self._rem_x = 0.0
         self._rem_y = 0.0
+        self._last_pointer_abs = False
         self._held_user_mods: set[int] = set()
         self._active_keysyms: dict[int, tuple[int, tuple[int, ...]]] = {}
-        self._pressed_buttons: set[int] = set()
+        self._pressed_buttons: dict[int, int] = {}
 
     @property
     def is_open(self) -> bool:
@@ -240,12 +241,11 @@ class UInputDriver:
         self._active_keysyms.clear()
         self._held_user_mods.clear()
 
-        if self._mouse_fd is not None:
-            for btn in list(self._pressed_buttons):
-                try:
-                    self._emit_events(self._mouse_fd, [(EV_KEY, btn, 0)])
-                except Exception:
-                    pass
+        for btn, btn_fd in list(self._pressed_buttons.items()):
+            try:
+                self._emit_events(btn_fd, [(EV_KEY, btn, 0)])
+            except Exception:
+                pass
         self._pressed_buttons.clear()
 
     def close(self) -> None:
@@ -258,11 +258,13 @@ class UInputDriver:
                     setattr(self, attr, None)
             self._rem_x = 0.0
             self._rem_y = 0.0
+            self._last_pointer_abs = False
 
     def pointer_motion_rel(self, dx: float, dy: float) -> None:
         with self._lock:
             if self._mouse_fd is None:
                 return
+            self._last_pointer_abs = False
             total_x = float(dx) + self._rem_x
             total_y = float(dy) + self._rem_y
             step_x = int(round(total_x))
@@ -282,6 +284,7 @@ class UInputDriver:
         with self._lock:
             if self._abs_fd is None:
                 return
+            self._last_pointer_abs = True
             cx = max(0.0, min(1.0, float(nx)))
             cy = max(0.0, min(1.0, float(ny)))
             ax = int(round(cx * ABS_MAX))
@@ -290,15 +293,27 @@ class UInputDriver:
 
     def pointer_button(self, button_code: int, pressed: bool) -> None:
         with self._lock:
-            if self._mouse_fd is None:
-                return
             code = int(button_code)
             val = 1 if pressed else 0
-            self._emit_events(self._mouse_fd, [(EV_KEY, code, val)])
             if pressed:
-                self._pressed_buttons.add(code)
+                if self._last_pointer_abs and code in _ABS_BUTTONS and self._abs_fd is not None:
+                    target_fd = self._abs_fd
+                else:
+                    target_fd = self._mouse_fd
+                if target_fd is None:
+                    return
+                self._emit_events(target_fd, [(EV_KEY, code, val)])
+                self._pressed_buttons[code] = target_fd
             else:
-                self._pressed_buttons.discard(code)
+                default_fd = (
+                    self._abs_fd
+                    if (self._last_pointer_abs and code in _ABS_BUTTONS and self._abs_fd is not None)
+                    else self._mouse_fd
+                )
+                target_fd = self._pressed_buttons.pop(code, default_fd)
+                if target_fd is None:
+                    return
+                self._emit_events(target_fd, [(EV_KEY, code, val)])
 
     def pointer_scroll(self, dx: int, dy: int) -> None:
         with self._lock:

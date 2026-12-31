@@ -92,15 +92,14 @@ def build_pipeline_description(
     quality: int,
     initial_drop: bool = True,
 ) -> str:
-    """Build a low-latency GStreamer pipeline with idle valve and pre-encode rate limiting."""
+    """Build a low-latency GStreamer pipeline with idle valve and leaky queue."""
+    del fps  # Enforced by buffer pad probe before decode/scale/JPEG encode (handles framerate=0/1).
     drop_str = "true" if initial_drop else "false"
-    target_fps = max(1, int(fps))
     target_quality = int(quality)
     return (
-        f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=300 ! "
+        f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=100 ! "
         f"valve name=capture_valve drop={drop_str} ! "
-        f"videorate name=rate drop-only=true max-rate={target_fps} ! "
-        "queue max-size-buffers=1 leaky=downstream ! "
+        "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 leaky=downstream ! "
         "videoconvert ! "
         "videoscale add-borders=false ! "
         "capsfilter name=scale_caps ! "
@@ -124,7 +123,7 @@ class PortalBackend(DesktopBackend):
         self._use_external_glib_loop = use_external_glib_loop
 
         self._on_frame: FrameCallback | None = None
-        self._last_frame_ts = 0.0
+        self._last_capture_ts = 0.0
         self._src_width = 0
         self._src_height = 0
         self._logical_width = 0
@@ -146,7 +145,6 @@ class PortalBackend(DesktopBackend):
         self._pipeline: Any = None
         self._pipeline_bus: Any = None
         self._valve: Any = None
-        self._videorate: Any = None
         self._encoder: Any = None
         self._scale_caps: Any = None
         self._current_caps_size: tuple[int, int] | None = None
@@ -461,7 +459,6 @@ class PortalBackend(DesktopBackend):
             self._pipeline = None
             self._pipeline_bus = None
             self._valve = None
-            self._videorate = None
             self._encoder = None
             self._scale_caps = None
             self._current_caps_size = None
@@ -604,11 +601,15 @@ class PortalBackend(DesktopBackend):
         )
         pipeline = Gst.parse_launch(desc)
         valve = pipeline.get_by_name("capture_valve")
-        videorate = pipeline.get_by_name("rate")
         encoder = pipeline.get_by_name("enc")
         scale_caps = pipeline.get_by_name("scale_caps")
         sink = pipeline.get_by_name("sink")
         sink.connect("new-sample", self._on_new_sample)
+
+        if valve is not None and hasattr(valve, "get_static_pad"):
+            src_pad = valve.get_static_pad("src")
+            if src_pad is not None:
+                src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_rate_probe)
 
         if self._stopped.is_set():
             try:
@@ -620,7 +621,6 @@ class PortalBackend(DesktopBackend):
         with self._state_lock:
             self._pipeline = pipeline
             self._valve = valve
-            self._videorate = videorate
             self._encoder = encoder
             self._scale_caps = scale_caps
             if valve is not None:
@@ -672,16 +672,19 @@ class PortalBackend(DesktopBackend):
             LOG.warning("GStreamer stream reached EOS")
             self._schedule_recovery("GStreamer EOS")
 
+    def _on_rate_probe(self, _pad: Any, _info: Any) -> Any:
+        Gst = self._gst
+        now = time.monotonic()
+        min_interval = 1.0 / max(1, self.fps)
+        if now - self._last_capture_ts < min_interval:
+            return Gst.PadProbeReturn.DROP
+        self._last_capture_ts = now
+        return Gst.PadProbeReturn.OK
+
     def _on_new_sample(self, sink: Any) -> Any:
         Gst = self._gst
         sample = sink.emit("pull-sample")
         if sample is None:
-            return Gst.FlowReturn.OK
-
-        now = time.monotonic()
-        # Safety floor only; videorate max-rate handles primary FPS capping before JPEG encoding.
-        min_interval = 0.5 / max(1, self.fps)
-        if now - self._last_frame_ts < min_interval:
             return Gst.FlowReturn.OK
 
         caps = sample.get_caps()
@@ -706,7 +709,6 @@ class PortalBackend(DesktopBackend):
         finally:
             buf.unmap(map_info)
 
-        self._last_frame_ts = now
         cb = self._on_frame
         if cb is not None and jpeg_bytes:
             cb(width, height, jpeg_bytes)
@@ -715,6 +717,8 @@ class PortalBackend(DesktopBackend):
     def set_streaming_active(self, active: bool) -> None:
         with self._state_lock:
             self._streaming_active = bool(active)
+            if self._streaming_active:
+                self._last_capture_ts = 0.0
             valve = self._valve
             if valve is not None:
                 try:
@@ -729,15 +733,9 @@ class PortalBackend(DesktopBackend):
         max_width: int | None = None,
     ) -> None:
         with self._state_lock:
-            videorate = self._videorate
             encoder = self._encoder
         if fps is not None:
             self.fps = max(1, int(fps))
-            if videorate is not None:
-                try:
-                    videorate.set_property("max-rate", self.fps)
-                except Exception as exc:
-                    LOG.debug("Failed to update videorate max-rate: %s", exc)
         if quality is not None:
             self.quality = quality
             if encoder is not None:

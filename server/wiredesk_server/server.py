@@ -27,43 +27,79 @@ AUTH_TIMEOUT_SECONDS = 5.0
 AUTH_MAX_FAILURES = 5
 AUTH_WINDOW_SECONDS = 60.0
 CLOSE_AUTH_FAILED = 4001
+MAX_IN_FLIGHT_FRAMES = 2
+FRAME_ACK_TIMEOUT_SECONDS = 1.0
+SOCKET_SNDBUF_BYTES = 128 * 1024
 
 
 class _ClientSession:
-    """Holds one authenticated client with a depth-1 drop-oldest frame queue."""
+    """Holds one authenticated client with a drop-oldest pending frame and in-flight ack window."""
 
     def __init__(self, ws: WebSocketConnection) -> None:
         self.ws = ws
-        self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        self._pending_frame: tuple[int, bytes] | None = None
+        self._wakeup = asyncio.Event()
+        self._in_flight_seqs: deque[int] = deque()
+        self._last_send_ts = 0.0
         self._sender_task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         self._sender_task = asyncio.create_task(self._sender_loop())
 
-    def offer_frame(self, payload: bytes) -> None:
+    def offer_frame(self, seq: int, payload: bytes) -> None:
         if self.ws.closed:
             return
-        if self._frame_queue.full():
-            try:
-                self._frame_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            self._frame_queue.put_nowait(payload)
-        except asyncio.QueueFull:
-            pass
+        self._pending_frame = (seq, payload)
+        self._wakeup.set()
+
+    def ack_frame(self, seq: int) -> None:
+        ack_seq = seq & 0xFFFFFFFF
+        while (
+            self._in_flight_seqs
+            and ((ack_seq - self._in_flight_seqs[0]) & 0xFFFFFFFF) < 0x80000000
+        ):
+            self._in_flight_seqs.popleft()
+        self._wakeup.set()
 
     async def _sender_loop(self) -> None:
         while not self.ws.closed:
-            payload = await self._frame_queue.get()
+            if self._pending_frame is None:
+                self._wakeup.clear()
+                if self._pending_frame is None:
+                    await self._wakeup.wait()
+                continue
+
+            if len(self._in_flight_seqs) >= MAX_IN_FLIGHT_FRAMES:
+                rem = FRAME_ACK_TIMEOUT_SECONDS - (time.monotonic() - self._last_send_ts)
+                if rem > 0:
+                    self._wakeup.clear()
+                    if len(self._in_flight_seqs) >= MAX_IN_FLIGHT_FRAMES:
+                        try:
+                            await asyncio.wait_for(self._wakeup.wait(), timeout=rem)
+                        except asyncio.TimeoutError:
+                            self._in_flight_seqs.clear()
+                    continue
+                self._in_flight_seqs.clear()
+
+            pending = self._pending_frame
+            if pending is None:
+                continue
+            self._pending_frame = None
+            seq, payload = pending
             if self.ws.closed:
                 break
+            # Record before send_binary so an ack arriving during drain() pops this seq cleanly.
+            self._in_flight_seqs.append(seq & 0xFFFFFFFF)
+            self._last_send_ts = time.monotonic()
             try:
                 await self.ws.send_binary(payload)
             except (OSError, ConnectionError):
                 break
 
     async def close(self) -> None:
+        self._pending_frame = None
+        self._in_flight_seqs.clear()
+        self._wakeup.set()
         if self._sender_task is not None:
             self._sender_task.cancel()
             try:
@@ -91,7 +127,7 @@ class WireDeskServer:
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[_ClientSession] = set()
         self._seq = 0
-        self._latest_frame: bytes | None = None
+        self._latest_frame: tuple[int, bytes] | None = None
         self._screen_width = 0
         self._screen_height = 0
         self._auth_failures: dict[str, deque[float]] = defaultdict(deque)
@@ -133,9 +169,9 @@ class WireDeskServer:
             self._screen_width = width
             self._screen_height = height
         payload = encode_video_frame(width, height, self._seq, jpeg_bytes)
-        self._latest_frame = payload
+        self._latest_frame = (self._seq, payload)
         for client in list(self._clients):
-            client.offer_frame(payload)
+            client.offer_frame(self._seq, payload)
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -220,6 +256,10 @@ class WireDeskServer:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_SNDBUF_BYTES)
+            except OSError:
+                pass
 
         try:
             ws = await WebSocketConnection.accept(reader, writer)
@@ -257,7 +297,8 @@ class WireDeskServer:
                 self.backend.set_streaming_active(True)
             self._notify_clients_changed()
             if self._latest_frame is not None:
-                session.offer_frame(self._latest_frame)
+                latest_seq, latest_payload = self._latest_frame
+                session.offer_frame(latest_seq, latest_payload)
 
             LOG.info("Client authenticated from %s (active=%d)", ws.peer_ip, len(self._clients))
 
@@ -272,7 +313,7 @@ class WireDeskServer:
                 except ValueError as exc:
                     LOG.debug("Ignoring invalid message from %s: %s", ws.peer_ip, exc)
                     continue
-                await self._dispatch(ws, parsed)
+                await self._dispatch(ws, session, parsed)
         except (WebSocketError, ConnectionError, OSError) as exc:
             LOG.debug("Connection error from %s: %s", ws.peer_ip, exc)
         finally:
@@ -287,9 +328,11 @@ class WireDeskServer:
             else:
                 await ws.close()
 
-    async def _dispatch(self, ws: WebSocketConnection, msg: dict[str, Any]) -> None:
+    async def _dispatch(self, ws: WebSocketConnection, session: _ClientSession, msg: dict[str, Any]) -> None:
         mtype = msg["type"]
-        if mtype == "mouse_move_abs":
+        if mtype == "frame_ack":
+            session.ack_frame(msg["seq"])
+        elif mtype == "mouse_move_abs":
             self.backend.pointer_motion_abs(msg["x"], msg["y"])
         elif mtype == "mouse_move_rel":
             self.backend.pointer_motion_rel(msg["dx"], msg["dy"])

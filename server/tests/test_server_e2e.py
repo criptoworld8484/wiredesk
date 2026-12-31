@@ -11,7 +11,7 @@ from pathlib import Path
 from wiredesk_server.config import ServerConfig
 from wiredesk_server.mock_backend import MockBackend
 from wiredesk_server.protocol import BTN_LEFT, decode_video_frame
-from wiredesk_server.server import AUTH_MAX_FAILURES, WireDeskServer
+from wiredesk_server.server import AUTH_MAX_FAILURES, WireDeskServer, _ClientSession
 from wiredesk_server.ws import OPCODE_BINARY, OPCODE_CLOSE, OPCODE_TEXT
 
 from test_ws import _client_frame, _client_handshake, _read_server_frame
@@ -165,6 +165,87 @@ class ServerE2ETest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(toggles, [True, False])
         self.assertIsNone(self.server._latest_frame)
+
+    async def test_frame_ack_flow_control_caps_in_flight_window(self) -> None:
+        port = self.server.bound_port
+        reader, writer, _ = await _client_handshake(port)
+        writer.write(_client_frame(OPCODE_TEXT, json.dumps({"type": "auth", "token": self.cfg.token}).encode()))
+        await writer.drain()
+
+        op, payload = await _read_server_frame(reader)
+        self.assertEqual(op, OPCODE_TEXT)
+        self.assertEqual(json.loads(payload.decode())["type"], "auth_ok")
+
+        # Read the first 2 frames (MAX_IN_FLIGHT_FRAMES = 2)
+        seqs: list[int] = []
+        for _ in range(2):
+            op, frame = await asyncio.wait_for(_read_server_frame(reader), timeout=1.0)
+            self.assertEqual(op, OPCODE_BINARY)
+            seqs.append(decode_video_frame(frame)[2])
+
+        # Without frame_ack, a 3rd frame MUST NOT arrive immediately
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(_read_server_frame(reader), timeout=0.25)
+
+        # Sending frame_ack for the newest received seq immediately unlocks the next frame
+        writer.write(_client_frame(OPCODE_TEXT, json.dumps({"type": "frame_ack", "seq": seqs[-1]}).encode()))
+        await writer.drain()
+        op, frame3 = await asyncio.wait_for(_read_server_frame(reader), timeout=0.5)
+        self.assertEqual(op, OPCODE_BINARY)
+        seq3 = decode_video_frame(frame3)[2]
+        self.assertGreater(seq3, seqs[-1])
+
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_client_session_tracks_sent_seqs_across_gaps_and_early_ack(self) -> None:
+        sent: list[int] = []
+        ack_triggered = False
+
+        class _FakeWS:
+            closed = False
+
+            async def send_binary(self, payload: bytes) -> None:
+                nonlocal ack_triggered
+                seq = int.from_bytes(payload, "big")
+                sent.append(seq)
+                # Simulate ack arriving while send_binary is still suspended
+                if not ack_triggered and seq == 10:
+                    ack_triggered = True
+                    session.ack_frame(10)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        session = _ClientSession(_FakeWS())  # type: ignore[arg-type]
+        session.start()
+        try:
+            # Send 10 (early acked during send) and 14 (gap of 4 global seqs)
+            session.offer_frame(10, (10).to_bytes(4, "big"))
+            await asyncio.sleep(0.02)
+            session.offer_frame(14, (14).to_bytes(4, "big"))
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(session._in_flight_seqs), 1)
+            self.assertEqual(list(session._in_flight_seqs), [14])
+
+            # Frame 18 MUST send immediately because only 1 frame (14) is in flight
+            session.offer_frame(18, (18).to_bytes(4, "big"))
+            await asyncio.sleep(0.02)
+            self.assertEqual(sent, [10, 14, 18])
+            self.assertEqual(list(session._in_flight_seqs), [14, 18])
+
+            # Acking stale seq 10 after 14/18 are sent MUST NOT inflate or break window
+            session.ack_frame(10)
+            self.assertEqual(list(session._in_flight_seqs), [14, 18])
+
+            # Acking 14 frees one slot; frame 22 sends cleanly
+            session.ack_frame(14)
+            session.offer_frame(22, (22).to_bytes(4, "big"))
+            await asyncio.sleep(0.02)
+            self.assertEqual(sent, [10, 14, 18, 22])
+            self.assertEqual(list(session._in_flight_seqs), [18, 22])
+        finally:
+            await session.close()
 
 
 if __name__ == "__main__":

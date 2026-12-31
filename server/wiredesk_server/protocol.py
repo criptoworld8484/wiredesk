@@ -183,4 +183,10 @@ def parse_client_message(raw: str) -> dict[str, Any]:
         ts = _as_int(data.get("ts", 0), "ts")
         return {"type": "ping", "ts": ts}
 
+    if msg_type == "frame_ack":
+        seq = _as_int(data.get("seq"), "seq")
+        if seq < 0 or seq > 0xFFFFFFFF:
+            raise ValueError(f"seq out of range: {seq}")
+        return {"type": "frame_ack", "seq": seq}
+
     raise ValueError(f"Unknown message type: {msg_type!r}")

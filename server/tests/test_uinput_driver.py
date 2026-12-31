@@ -204,6 +204,27 @@ class UInputDriverTest(unittest.TestCase):
             ],
         )
 
+    def test_button_routes_to_last_pointer_device_and_releases_on_matching_fd(self) -> None:
+        drv, fake = self._make_driver()
+        drv.open()
+
+        # After pointer_motion_abs, BTN_LEFT goes to abs fd (12)
+        drv.pointer_motion_abs(0.5, 0.5)
+        fake.writes.clear()
+        drv.pointer_button(BTN_LEFT, True)
+        # Switch pointer mode while holding button; release MUST still go to fd 12
+        drv.pointer_motion_rel(5.0, 0.0)
+        drv.pointer_button(BTN_LEFT, False)
+        self.assertEqual(fake.writes[0], (12, [(EV_KEY, BTN_LEFT, 1), (EV_SYN, SYN_REPORT, 0)]))
+        self.assertEqual(fake.writes[-1], (12, [(EV_KEY, BTN_LEFT, 0), (EV_SYN, SYN_REPORT, 0)]))
+
+        # After close() with stuck abs button, release MUST go to fd 12
+        drv.pointer_motion_abs(0.2, 0.3)
+        drv.pointer_button(BTN_LEFT, True)
+        fake.writes.clear()
+        drv.close()
+        self.assertEqual(fake.writes, [(12, [(EV_KEY, BTN_LEFT, 0), (EV_SYN, SYN_REPORT, 0)])])
+
 
 if __name__ == "__main__":
     unittest.main()
