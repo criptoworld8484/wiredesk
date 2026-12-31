@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
@@ -144,9 +147,32 @@ pub fn install_service() -> Result<(), String> {
         );
     }
 
-    let _ = unsafe { StartServiceW(service.0, None) };
+    // Pre-create shared config elevated so non-elevated tray startup can read it immediately.
+    crate::config::load_or_create_config(Some(cfg_dir.clone()), false, true)
+        .map_err(|e| format!("Failed to initialize config in {}: {e}", cfg_dir.display()))?;
+
+    match unsafe { StartServiceW(service.0, None) } {
+        Ok(()) => {}
+        Err(err) if err.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
+        Err(err) => warn!("StartServiceW returned error: {err}"),
+    }
+    if !wait_for_service_state(true, 5000) {
+        warn!("Windows service '{SERVICE_NAME}' did not report SERVICE_RUNNING within 5s");
+    }
     info!("Installed and started Windows service '{SERVICE_NAME}'");
     Ok(())
+}
+
+pub fn wait_for_service_state(want_running: bool, timeout_ms: u64) -> bool {
+    let attempts = (timeout_ms / 200).max(1);
+    for _ in 0..attempts {
+        match query_service_running() {
+            Some(running) if running == want_running => return true,
+            None => return false,
+            Some(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    query_service_running() == Some(want_running)
 }
 
 pub fn uninstall_service() -> Result<(), String> {
@@ -210,26 +236,56 @@ pub fn query_service_running() -> Option<bool> {
     Some(ssp.dwCurrentState == SERVICE_RUNNING)
 }
 
-pub fn control_service(start: bool) -> Result<(), String> {
+#[derive(Debug)]
+pub enum ServiceControlError {
+    AccessDenied(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ServiceControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceControlError::AccessDenied(msg) | ServiceControlError::Other(msg) => {
+                write!(f, "{msg}")
+            }
+        }
+    }
+}
+
+fn map_control_err(op: &str, err: windows::core::Error) -> ServiceControlError {
+    let msg = format!("{op} failed: {err}");
+    if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        ServiceControlError::AccessDenied(msg)
+    } else {
+        ServiceControlError::Other(msg)
+    }
+}
+
+pub fn control_service(start: bool) -> Result<(), ServiceControlError> {
     let scm = ScHandleGuard(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), 0x0001) }
-            .map_err(|e| format!("OpenSCManagerW failed: {e}"))?,
+            .map_err(|e| map_control_err("OpenSCManagerW", e))?,
     );
     let name_w = to_wide_null(SERVICE_NAME);
     let access = if start { SERVICE_START } else { SERVICE_STOP };
     let service = ScHandleGuard(
         unsafe { OpenServiceW(scm.0, PCWSTR(name_w.as_ptr()), access) }
-            .map_err(|e| format!("OpenServiceW failed: {e}"))?,
+            .map_err(|e| map_control_err("OpenServiceW", e))?,
     );
     if start {
-        unsafe { StartServiceW(service.0, None) }
-            .map_err(|e| format!("StartServiceW failed: {e}"))?;
+        match unsafe { StartServiceW(service.0, None) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+            Err(e) => Err(map_control_err("StartServiceW", e)),
+        }
     } else {
         let mut status = SERVICE_STATUS::default();
-        unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) }
-            .map_err(|e| format!("ControlService(STOP) failed: {e}"))?;
+        match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
+            Err(e) => Err(map_control_err("ControlService(STOP)", e)),
+        }
     }
-    Ok(())
 }
 
 pub fn run_service() -> Result<(), String> {

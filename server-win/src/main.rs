@@ -76,6 +76,15 @@ struct Cli {
     /// Stop and uninstall the WireDesk Windows service (requires Administrator)
     #[arg(long)]
     uninstall_service: bool,
+    /// Start the installed WireDesk Windows service (requires Administrator)
+    #[arg(long)]
+    start_service: bool,
+    /// Stop the installed WireDesk Windows service (requires Administrator)
+    #[arg(long)]
+    stop_service: bool,
+    /// Show WireDesk connection info in a GUI dialog
+    #[arg(long)]
+    show_info: bool,
     /// Use synthetic JPEG backend instead of DXGI/GDI capture (testing only)
     #[arg(long)]
     mock: bool,
@@ -225,6 +234,20 @@ fn main() {
             }
             return;
         }
+        if cli.start_service {
+            if let Err(err) = win::service::control_service(true) {
+                error!("{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if cli.stop_service {
+            if let Err(err) = win::service::control_service(false) {
+                error!("{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if cli.service {
             if let Err(err) = win::service::run_service() {
                 error!("{err}");
@@ -238,13 +261,29 @@ fn main() {
     let mut cfg = match load_or_create_config(cli.config_dir.clone(), cli.reset_token, prefer_program_data) {
         Ok(c) => c,
         Err(err) => {
-            error!("Failed to load config: {err}");
+            let msg = format!("Failed to load config: {err}");
+            error!("{msg}");
+            #[cfg(windows)]
+            {
+                let gui_mode = cli.tray
+                    || cli.show_info
+                    || (!cli.headless && !cli.helper && !cli.mock && !cli.show_token);
+                if gui_mode {
+                    win::tray::show_error_dialog(&msg);
+                }
+            }
             std::process::exit(1);
         }
     };
 
     if cli.show_token {
         println!("{}", cfg.token);
+        return;
+    }
+
+    #[cfg(windows)]
+    if cli.show_info {
+        win::tray::show_info_standalone(&cfg);
         return;
     }
 

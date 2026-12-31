@@ -5,11 +5,15 @@ on:
   push:
     branches: [main]
     paths:
+      - "assets/icons/**"
+      - "scripts/render_icons.py"
       - "server-win/**"
       - "packaging/windows/**"
       - ".github/workflows/build-windows.yml"
   pull_request:
     paths:
+      - "assets/icons/**"
+      - "scripts/render_icons.py"
       - "server-win/**"
       - "packaging/windows/**"
       - ".github/workflows/build-windows.yml"
@@ -33,6 +37,29 @@ jobs:
 
       - name: Build release binary
         run: cargo build --manifest-path server-win/Cargo.toml --release
+
+      - name: Verify GUI subsystem and embedded icon resource
+        shell: pwsh
+        run: |
+          $exe = "server-win/target/release/wiredesk-server.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [BitConverter]::ToUInt32($bytes, 0x3C)
+          $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+          $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOff + 24 + 68)
+          $secOff = $peOff + 24 + $optSize
+          $sections = @()
+          for ($i = 0; $i -lt $numSec; $i++) {
+            $name = [System.Text.Encoding]::ASCII.GetString($bytes, $secOff + ($i * 40), 8).TrimEnd([char]0)
+            $sections += $name
+          }
+          Write-Host "PE subsystem=$subsystem sections=$($sections -join ',')"
+          if ($subsystem -ne 2) {
+            throw "Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2), got $subsystem"
+          }
+          if ($sections -notcontains ".rsrc") {
+            throw "Missing .rsrc section (embedded icon resource not linked)"
+          }
 
       - name: Build Inno Setup installer
         shell: pwsh

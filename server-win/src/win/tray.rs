@@ -1,12 +1,12 @@
 //! Native Win32 Notification Area tray icon and context menu (`Shell_NotifyIconW`).
-//! Mirrors the Linux StatusNotifierItem UX: custom minimalist state icons
-//! (ready = sky blue, connected = emerald, stopped = muted slashed),
-//! left- or right-click menu, detected IPv4 addresses, Copy Auth Token,
-//! Show Connection Info, Start/Stop Server, and live service state sync.
+//! Embeds the exact Linux WireDesk SVG-rendered PNG icons (with dark/light taskbar
+//! variants), handles Explorer restarts (`TaskbarCreated`), theme switches
+//! (`WM_SETTINGCHANGE`), and UAC-elevated service start/stop fallback.
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -16,44 +16,55 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
-};
+use windows::Win32::System::Console::FreeConsole;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    KillTimer, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetTimer, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, HMENU, ICONINFO,
-    IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    GetSystemMetrics, KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    TranslateMessage, CW_USEDEFAULT, HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON,
+    SM_CXSMICON, SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 use crate::config::ServerConfig;
 use crate::server::WireDeskServer;
 use crate::win::backend::WindowsBackend;
-use crate::win::service;
+use crate::win::service::{self, ServiceControlError};
+
+const PNG_APP_48: &[u8] = include_bytes!("../../assets/wiredesk-48.png");
+const PNG_TRAY_READY_DARK: &[u8] = include_bytes!("../../assets/wiredesk-tray-48.png");
+const PNG_TRAY_CONNECTED_DARK: &[u8] = include_bytes!("../../assets/wiredesk-tray-connected-48.png");
+const PNG_TRAY_PAUSED_DARK: &[u8] = include_bytes!("../../assets/wiredesk-tray-paused-48.png");
+const PNG_TRAY_READY_LIGHT: &[u8] = include_bytes!("../../assets/wiredesk-tray-light-48.png");
+const PNG_TRAY_CONNECTED_LIGHT: &[u8] =
+    include_bytes!("../../assets/wiredesk-tray-connected-light-48.png");
+const PNG_TRAY_PAUSED_LIGHT: &[u8] = include_bytes!("../../assets/wiredesk-tray-paused-light-48.png");
 
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_TRAY_SYNC: u32 = WM_APP + 2;
 const TIMER_SERVICE_POLL: usize = 1;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+const ICON_RES_VER: u32 = 0x0003_0000;
 
 const ID_COPY_TOKEN: usize = 1001;
 const ID_SHOW_INFO: usize = 1002;
 const ID_TOGGLE_SERVER: usize = 1003;
 const ID_QUIT: usize = 1004;
 
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_CTX: Mutex<Option<TrayContext>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,14 +81,25 @@ struct TrayIcons {
 }
 
 impl TrayIcons {
-    fn create() -> Self {
+    fn create(light_taskbar: bool) -> Self {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let (ready_png, connected_png, stopped_png) = if light_taskbar {
+            (
+                PNG_TRAY_READY_LIGHT,
+                PNG_TRAY_CONNECTED_LIGHT,
+                PNG_TRAY_PAUSED_LIGHT,
+            )
+        } else {
+            (
+                PNG_TRAY_READY_DARK,
+                PNG_TRAY_CONNECTED_DARK,
+                PNG_TRAY_PAUSED_DARK,
+            )
+        };
         Self {
-            stopped: create_tray_icon(TrayVisualState::Stopped)
-                .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()),
-            ready: create_tray_icon(TrayVisualState::Ready)
-                .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()),
-            connected: create_tray_icon(TrayVisualState::Connected)
-                .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()),
+            stopped: load_png_icon(stopped_png, size).unwrap_or_else(load_fallback_icon),
+            ready: load_png_icon(ready_png, size).unwrap_or_else(load_fallback_icon),
+            connected: load_png_icon(connected_png, size).unwrap_or_else(load_fallback_icon),
         }
     }
 
@@ -89,8 +111,9 @@ impl TrayIcons {
         }
     }
 
-    fn destroy(self) {
-        for icon in [self.stopped, self.ready, self.connected] {
+    fn destroy_handles(handles: [usize; 3]) {
+        for raw in handles {
+            let icon = HICON(raw as *mut _);
             if !icon.is_invalid() {
                 unsafe {
                     let _ = DestroyIcon(icon);
@@ -105,6 +128,7 @@ struct TrayContext {
     use_service: bool,
     running: bool,
     clients: usize,
+    light_taskbar: bool,
     shutdown_tx: Option<watch::Sender<bool>>,
     server_thread: Option<thread::JoinHandle<()>>,
     hwnd: usize,
@@ -134,6 +158,10 @@ impl TrayContext {
         HICON(raw as *mut _)
     }
 
+    fn icon_handles(&self) -> [usize; 3] {
+        [self.icon_stopped, self.icon_ready, self.icon_connected]
+    }
+
     fn tooltip(&self) -> String {
         if !self.running {
             "WireDesk · Stopped".to_string()
@@ -152,121 +180,48 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Build a crisp 32x32 minimalist monitor-frame WireDesk tray icon in BGRA memory
-/// matching the Linux StatusNotifierItem icons (sky blue / emerald / muted slash).
-fn create_tray_icon(state: TrayVisualState) -> Option<HICON> {
-    const SIZE: i32 = 32;
-    let mut pixels = vec![0u32; (SIZE * SIZE) as usize]; // 0xAARRGGBB
-
-    let frame_color: u32 = match state {
-        TrayVisualState::Stopped => 0xFF94A3B8, // muted slate
-        _ => 0xFFF1F5F9,                        // crisp off-white
-    };
-    let dot_color: u32 = match state {
-        TrayVisualState::Ready => 0xFF38BDF8,     // sky blue
-        TrayVisualState::Connected => 0xFF22C55E, // emerald green
-        TrayVisualState::Stopped => 0xFF94A3B8,   // muted slate
-    };
-
-    let set_px = |buf: &mut [u32], x: i32, y: i32, color: u32| {
-        if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
-            buf[(y * SIZE + x) as usize] = color;
-        }
-    };
-
-    // Rounded monitor bezel: x in [3..28], y in [5..22], 2px stroke
-    for y in 5..=22 {
-        for x in 3..=28 {
-            let corner = (x <= 4 && y <= 6)
-                || (x >= 27 && y <= 6)
-                || (x <= 4 && y >= 21)
-                || (x >= 27 && y >= 21);
-            if corner {
-                continue;
-            }
-            let border = x <= 4 || x >= 27 || y <= 6 || y >= 21;
-            if border {
-                set_px(&mut pixels, x, y, frame_color);
-            }
-        }
+fn load_png_icon(png_bytes: &[u8], size: i32) -> Option<HICON> {
+    unsafe {
+        CreateIconFromResourceEx(png_bytes, true, ICON_RES_VER, size, size, LR_DEFAULTCOLOR).ok()
     }
-    // Stand neck and base
-    for y in 23..=25 {
-        for x in 14..=17 {
-            set_px(&mut pixels, x, y, frame_color);
-        }
-    }
-    for y in 26..=27 {
-        for x in 10..=21 {
-            set_px(&mut pixels, x, y, frame_color);
-        }
-    }
+}
 
-    // Status indicator: diagonal slash when stopped, glowing dot when running/connected
-    if state == TrayVisualState::Stopped {
-        for i in 0..20 {
-            let sx = 6 + i;
-            let sy = 23 - i;
-            set_px(&mut pixels, sx, sy, 0xFFEF4444);
-            set_px(&mut pixels, sx + 1, sy, 0xFFEF4444);
-        }
-    } else {
-        let cx = 15.5f32;
-        let cy = 13.5f32;
-        for y in 9..=18 {
-            for x in 11..=20 {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                if dx * dx + dy * dy <= 16.0 {
-                    set_px(&mut pixels, x, y, dot_color);
+fn load_fallback_icon() -> HICON {
+    unsafe {
+        if let Ok(hmod) = GetModuleHandleW(None) {
+            let hinst: HINSTANCE = hmod.into();
+            if let Ok(icon) = LoadIconW(hinst, PCWSTR(1usize as *const u16)) {
+                if !icon.is_invalid() {
+                    return icon;
                 }
             }
         }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
+}
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
+fn load_app_icon() -> HICON {
+    let size = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    load_png_icon(PNG_APP_48, size).unwrap_or_else(load_fallback_icon)
+}
+
+fn is_light_taskbar() -> bool {
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_wide_null("SystemUsesLightTheme");
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut _),
+            Some(&mut size),
+        )
     };
-
-    unsafe {
-        let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-        let color_bmp: HBITMAP =
-            CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        if bits.is_null() {
-            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
-            return None;
-        }
-        ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
-
-        // All-zero monochrome AND mask so alpha channel from the 32-bit DIB controls transparency.
-        let mask_bytes = vec![0u8; ((SIZE / 8) * SIZE) as usize];
-        let mask_bmp: HBITMAP = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr() as *const _));
-
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let icon = CreateIconIndirect(&info).ok();
-
-        // Windows duplicates bitmaps into the HICON; release temporary GDI bitmaps immediately.
-        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
-        if !mask_bmp.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
-        }
-        icon
-    }
+    err.0 == 0 && data == 1
 }
 
 /// Detect local IPv4 addresses without flashing a console window.
@@ -354,20 +309,68 @@ fn show_info_dialog(cfg: &ServerConfig, status: &str) {
     }
 }
 
-fn update_tray_visual(hwnd: HWND, icon: HICON, tip: &str) {
+pub fn show_info_standalone(cfg: &ServerConfig) {
+    let status = match service::query_service_running() {
+        Some(true) => "Service Running",
+        Some(false) => "Service Stopped",
+        None => "Not Running",
+    };
+    show_info_dialog(cfg, status);
+}
+
+pub fn show_error_dialog(message: &str) {
+    let title = to_wide_null("WireDesk Error");
+    let body = to_wide_null(message);
+    unsafe {
+        let _ = MessageBoxW(
+            HWND(ptr::null_mut()),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn build_nid(hwnd: HWND, icon: HICON, tip: &str, include_callback: bool) -> NOTIFYICONDATAW {
+    let mut flags = NIF_ICON | NIF_TIP;
+    if include_callback {
+        flags |= NIF_MESSAGE;
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        uFlags: NIF_ICON | NIF_TIP,
+        uFlags: flags,
+        uCallbackMessage: if include_callback { WM_TRAYICON } else { 0 },
         hIcon: icon,
         ..Default::default()
     };
     let wide = to_wide_null(tip);
     let len = wide.len().min(nid.szTip.len() - 1);
     nid.szTip[..len].copy_from_slice(&wide[..len]);
+    nid
+}
+
+fn update_tray_visual(hwnd: HWND, icon: HICON, tip: &str) {
+    let nid = build_nid(hwnd, icon, tip, false);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn re_add_tray_icon() {
+    let update = {
+        let guard = TRAY_CTX.lock().unwrap();
+        guard.as_ref().map(|c| {
+            let st = c.visual_state();
+            (HWND(c.hwnd as *mut _), c.icon_for(st), c.tooltip())
+        })
+    };
+    if let Some((hwnd, icon, tip)) = update {
+        let nid = build_nid(hwnd, icon, &tip, true);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
     }
 }
 
@@ -381,6 +384,72 @@ fn sync_tray_from_state() {
     };
     if let Some((hwnd, icon, tip)) = update {
         update_tray_visual(hwnd, icon, &tip);
+    }
+}
+
+fn reload_icons_if_theme_changed() {
+    let new_light = is_light_taskbar();
+    let needs_reload = TRAY_CTX
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.light_taskbar != new_light)
+        .unwrap_or(false);
+    if !needs_reload {
+        return;
+    }
+
+    let new_icons = TrayIcons::create(new_light);
+    let swap = {
+        let mut guard = TRAY_CTX.lock().unwrap();
+        guard.as_mut().map(|c| {
+            let old = c.icon_handles();
+            c.light_taskbar = new_light;
+            c.icon_stopped = new_icons.stopped.0 as usize;
+            c.icon_ready = new_icons.ready.0 as usize;
+            c.icon_connected = new_icons.connected.0 as usize;
+            let st = c.visual_state();
+            (old, HWND(c.hwnd as *mut _), c.icon_for(st), c.tooltip())
+        })
+    };
+    if let Some((old, hwnd, icon, tip)) = swap {
+        // Update Shell_NotifyIconW BEFORE destroying the previous HICONs.
+        update_tray_visual(hwnd, icon, &tip);
+        TrayIcons::destroy_handles(old);
+    } else {
+        TrayIcons::destroy_handles([
+            new_icons.stopped.0 as usize,
+            new_icons.ready.0 as usize,
+            new_icons.connected.0 as usize,
+        ]);
+    }
+}
+
+fn elevate_service_control(hwnd: HWND, start: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let verb_w = to_wide_null("runas");
+    let params = if start {
+        "--start-service"
+    } else {
+        "--stop-service"
+    };
+    let params_w = to_wide_null(params);
+    let res = unsafe {
+        ShellExecuteW(
+            hwnd,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    let code = res.0 as isize;
+    if code <= 32 {
+        Err(format!("UAC elevation failed or was cancelled (code {code})"))
+    } else {
+        Ok(())
     }
 }
 
@@ -401,38 +470,38 @@ fn start_embedded_server(ctx: &mut TrayContext) {
             rt.block_on(async move {
                 let backend = Arc::new(WindowsBackend::new(&cfg));
                 let cb = Arc::new(|count: usize| {
-                    let update = {
+                    let hwnd = {
                         let mut guard = TRAY_CTX.lock().unwrap();
                         guard.as_mut().map(|c| {
                             c.clients = count;
-                            let st = c.visual_state();
-                            c.last_visual_state = st;
-                            (HWND(c.hwnd as *mut _), c.icon_for(st), c.tooltip())
+                            c.last_visual_state = c.visual_state();
+                            HWND(c.hwnd as *mut _)
                         })
                     };
-                    if let Some((hwnd, icon, tip)) = update {
-                        update_tray_visual(hwnd, icon, &tip);
+                    if let Some(hwnd) = hwnd {
+                        // Marshal Shell_NotifyIconW onto the GUI thread to avoid racing DestroyIcon.
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_TRAY_SYNC, WPARAM(0), LPARAM(0));
+                        }
                     }
                 });
                 if let Ok(server) = WireDeskServer::bind(cfg, backend, Some(cb)).await {
                     server.run(rx).await;
                 }
             });
-            let update = {
+            let hwnd = {
                 let mut guard = TRAY_CTX.lock().unwrap();
                 guard.as_mut().map(|c| {
                     c.running = false;
                     c.clients = 0;
                     c.last_visual_state = TrayVisualState::Stopped;
-                    (
-                        HWND(c.hwnd as *mut _),
-                        c.icon_for(TrayVisualState::Stopped),
-                        c.tooltip(),
-                    )
+                    HWND(c.hwnd as *mut _)
                 })
             };
-            if let Some((hwnd, icon, tip)) = update {
-                update_tray_visual(hwnd, icon, &tip);
+            if let Some(hwnd) = hwnd {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_SYNC, WPARAM(0), LPARAM(0));
+                }
             }
         })
         .ok();
@@ -569,12 +638,26 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        re_add_tray_icon();
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TRAYICON => {
             let ev = lparam.0 as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
                 show_context_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_TRAY_SYNC => {
+            sync_tray_from_state();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            reload_icons_if_theme_changed();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -587,8 +670,13 @@ unsafe extern "system" fn wnd_proc(
             let id = wparam.0 & 0xFFFF;
             match id {
                 ID_COPY_TOKEN => {
-                    if let Some(ctx) = TRAY_CTX.lock().unwrap().as_ref() {
-                        copy_to_clipboard(&ctx.config.token);
+                    let token = TRAY_CTX
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|c| c.config.token.clone());
+                    if let Some(token) = token {
+                        copy_to_clipboard(&token);
                     }
                 }
                 ID_SHOW_INFO => {
@@ -625,27 +713,50 @@ unsafe extern "system" fn wnd_proc(
                             None => ToggleAction::None,
                         }
                     };
-                    // Run blocking service calls and thread joins strictly OUTSIDE TRAY_CTX lock.
+                    // Run blocking service calls, UAC prompts, and joins strictly OUTSIDE TRAY_CTX lock.
                     match action {
                         ToggleAction::ControlService(target_start) => {
-                            match service::control_service(target_start) {
+                            let result = match service::control_service(target_start) {
+                                Ok(()) => Ok(()),
+                                Err(ServiceControlError::AccessDenied(_)) => {
+                                    elevate_service_control(hwnd, target_start)
+                                }
+                                Err(ServiceControlError::Other(msg)) => Err(msg),
+                            };
+                            match result {
                                 Ok(()) => {
+                                    let reached =
+                                        service::wait_for_service_state(target_start, 5000);
+                                    let actual = service::query_service_running().unwrap_or(false);
                                     if let Some(ctx) = TRAY_CTX.lock().unwrap().as_mut() {
-                                        ctx.running = target_start;
+                                        ctx.running = actual;
                                         ctx.last_visual_state = ctx.visual_state();
                                     }
                                     sync_tray_from_state();
+                                    if !reached && actual != target_start {
+                                        let verb = if target_start { "start" } else { "stop" };
+                                        let title = to_wide_null("WireDesk Service");
+                                        let body = to_wide_null(&format!(
+                                            "The WireDesk service did not {verb} within 5 seconds."
+                                        ));
+                                        let _ = MessageBoxW(
+                                            hwnd,
+                                            PCWSTR(body.as_ptr()),
+                                            PCWSTR(title.as_ptr()),
+                                            MB_OK | MB_ICONERROR,
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     let title = to_wide_null("WireDesk Service");
                                     let body = to_wide_null(&format!(
-                                        "Could not change service state (Administrator privileges may be required):\n{err}"
+                                        "Could not change service state:\n{err}"
                                     ));
                                     let _ = MessageBoxW(
                                         hwnd,
                                         PCWSTR(body.as_ptr()),
                                         PCWSTR(title.as_ptr()),
-                                        MB_OK | MB_ICONINFORMATION,
+                                        MB_OK | MB_ICONERROR,
                                     );
                                 }
                             }
@@ -674,6 +785,11 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run_tray(config: ServerConfig) -> Result<(), String> {
+    // Ensure the tray process can never remain bound to a parent console window.
+    unsafe {
+        let _ = FreeConsole();
+    }
+
     let mutex_name = to_wide_null("Local\\WireDeskTrayMutex");
     let mutex = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) }
         .map_err(|e| format!("CreateMutexW failed: {e}"))?;
@@ -685,20 +801,22 @@ pub fn run_tray(config: ServerConfig) -> Result<(), String> {
         return Ok(());
     }
 
-    let use_service = service::query_service_running().is_some();
-    let initial_running = if use_service {
-        service::query_service_running().unwrap_or(false)
-    } else {
-        false
-    };
+    let taskbar_msg = unsafe { RegisterWindowMessageW(PCWSTR(to_wide_null("TaskbarCreated").as_ptr())) };
+    TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
+
+    let service_state = service::query_service_running();
+    let use_service = service_state.is_some();
+    let initial_running = service_state.unwrap_or(false);
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
         .into();
+    let app_icon = load_app_icon();
     let class_name = to_wide_null("WireDeskTrayWindow");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
+        hIcon: app_icon,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
@@ -722,12 +840,14 @@ pub fn run_tray(config: ServerConfig) -> Result<(), String> {
     }
     .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
-    let icons = TrayIcons::create();
+    let light_taskbar = is_light_taskbar();
+    let icons = TrayIcons::create(light_taskbar);
     let mut ctx = TrayContext {
         config,
         use_service,
         running: initial_running,
         clients: 0,
+        light_taskbar,
         shutdown_tx: None,
         server_thread: None,
         hwnd: hwnd.0 as usize,
@@ -744,18 +864,7 @@ pub fn run_tray(config: ServerConfig) -> Result<(), String> {
     let init_tip = ctx.tooltip();
     *TRAY_CTX.lock().unwrap() = Some(ctx);
 
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAYICON,
-        hIcon: icons.get(init_state),
-        ..Default::default()
-    };
-    let tip = to_wide_null(&init_tip);
-    let len = tip.len().min(nid.szTip.len() - 1);
-    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    let nid = build_nid(hwnd, icons.get(init_state), &init_tip, true);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         if use_service {
@@ -774,14 +883,18 @@ pub fn run_tray(config: ServerConfig) -> Result<(), String> {
         let _ = CloseHandle(mutex);
     }
 
-    let handles = TRAY_CTX
-        .lock()
-        .unwrap()
-        .take()
-        .map(|mut ctx| take_embedded_server_handles(&mut ctx));
-    if let Some((tx, th)) = handles {
+    let cleanup = TRAY_CTX.lock().unwrap().take().map(|mut ctx| {
+        let handles = take_embedded_server_handles(&mut ctx);
+        (handles, ctx.icon_handles())
+    });
+    if let Some(((tx, th), icon_handles)) = cleanup {
         join_embedded_server(tx, th);
+        TrayIcons::destroy_handles(icon_handles);
     }
-    icons.destroy();
+    if !app_icon.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(app_icon);
+        }
+    }
     Ok(())
 }
