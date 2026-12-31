@@ -1,0 +1,52 @@
+name: Build Windows Server
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "server-win/**"
+      - "packaging/windows/**"
+      - ".github/workflows/build-windows.yml"
+  pull_request:
+    paths:
+      - "server-win/**"
+      - "packaging/windows/**"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server-win
+
+      - name: Run unit and E2E tests
+        run: cargo test --manifest-path server-win/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --manifest-path server-win/Cargo.toml --release
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc packaging/windows/wiredesk.iss
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiredesk-windows
+          path: |
+            server-win/target/release/wiredesk-server.exe
+            dist/WireDesk-Setup-*.exe

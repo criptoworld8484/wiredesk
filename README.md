@@ -14,7 +14,7 @@ Simple, fast, zero-dependency remote desktop server for Debian / Pop!_OS **Wayla
 
 ### Option A: Install the `.deb` package (recommended — autostart + status bar icon)
 ```bash
-sudo apt install ./dist/wiredesk_0.1.2_all.deb
+sudo apt install ./dist/wiredesk_0.1.3_all.deb
 ```
 Once installed:
 - WireDesk starts automatically at login (`/etc/xdg/autostart/wiredesk.desktop`) and shows a minimalist icon in the status bar near the clock (`StatusNotifierItem` + `DBusMenu`):
@@ -80,7 +80,40 @@ journalctl --user -u wiredesk.service -f
 
 ---
 
-## 2. Install & Use the Android Client
+## 2. Install & Run the Windows Server (`server-win/`)
+
+The Windows server is a native, single-binary **Rust** executable speaking the exact same WireDesk v1 protocol (`docs/protocol.md`) — your existing **Android APK** connects to both Linux and Windows PCs without changes.
+
+### Features
+- **DXGI Desktop Duplication** capture (GPU-accelerated, 0% idle CPU) with automatic **GDI `BitBlt`** fallback (including hardware cursor rendering).
+- **Lock Screen (`Win+L`) and UAC support** via a `SYSTEM` Windows Service (`WireDesk`) that supervises a console-session helper using `OpenInputDesktop()` → `SetThreadDesktop()`.
+- **`SendInput()`** input injection with `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (1:1 with the Android local virtual cursor), `KEYEVENTF_UNICODE` for Spanish accented chars/`ñ`, and Win32 virtual keys for `Ctrl`/`Alt`/`Win` shortcuts.
+- Native **Win32 notification tray** (`Shell_NotifyIconW`) with **Copy Auth Token**, **Show Connection Info**, and **Start / Stop Server**.
+
+### Install via Setup Installer (recommended)
+Download `WireDesk-Setup-0.1.3.exe` from the `build-windows` GitHub Actions artifact (or build locally with Inno Setup 6) and run it as Administrator. It installs `wiredesk-server.exe`, registers and starts the `WireDesk` service (config stored in `%ProgramData%\WireDesk\config.json`), and adds the tray icon to Windows startup.
+
+Restrict Windows Firewall so port `5909` is only reachable from your WireGuard interface/subnet (e.g., `10.0.0.0/24`):
+```powershell
+New-NetFirewallRule -DisplayName "WireDesk (WireGuard)" -Direction Inbound -Protocol TCP -LocalPort 5909 -RemoteAddress 10.0.0.0/24 -Action Allow
+```
+
+### Build & Run from Source (Windows)
+```powershell
+cargo test --manifest-path server-win/Cargo.toml
+cargo build --manifest-path server-win/Cargo.toml --release
+
+# Portable user mode (no service, tray icon only):
+.\server-win\target\release\wiredesk-server.exe --tray
+
+# Service mode (run PowerShell as Administrator, enables Lock Screen & UAC):
+.\server-win\target\release\wiredesk-server.exe --install-service
+.\server-win\target\release\wiredesk-server.exe --show-token --config-dir C:\ProgramData\WireDesk
+```
+
+---
+
+## 3. Install & Use the Android Client
 
 ### Install the APK
 Build output path:
@@ -100,6 +133,8 @@ Or copy `app-debug.apk` to your phone and open it to install.
 4. Tap **Connect** (the profile is saved locally for one-tap reconnection).
 
 ### Controls cheatsheet
+In **Touchpad Mode**, the Android app renders a zero-latency **local virtual cursor** (RustDesk style) with density-independent tracking, a gentle precision speed curve, and zoom-scaled movement so aiming at small buttons and text fields stays accurate even over mobile/WireGuard links. Video frames use `frame_ack` backpressure (max 2 unacknowledged frames in flight) to prevent TCP bufferbloat lag.
+
 | Action | Touchpad Mode (default) | Direct Mode |
 | :--- | :--- | :--- |
 | Move cursor | 1-finger drag | Tap target |
@@ -121,11 +156,16 @@ Toolbar controls:
 
 ---
 
-## 3. Running Tests
+## 4. Running Tests
 
-### Server tests (zero extra deps)
+### Linux server tests (zero extra deps)
 ```bash
 PYTHONPATH=server python3 -m unittest discover -s server/tests -v
+```
+
+### Windows server tests (cross-platform)
+```bash
+cargo test --manifest-path server-win/Cargo.toml
 ```
 
 ### Android unit tests & APK build

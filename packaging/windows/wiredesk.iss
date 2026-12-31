@@ -1,0 +1,53 @@
+#define AppName "WireDesk"
+#define AppVersion "0.1.3"
+#define AppPublisher "WireDesk"
+#define AppExeName "wiredesk-server.exe"
+
+[Setup]
+AppId={{7E8B6E4A-2A4C-4D9E-9A55-7B1F4E2D8C10}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher={#AppPublisher}
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+OutputDir=..\..\dist
+OutputBaseFilename=WireDesk-Setup-{#AppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\{#AppExeName}
+
+[Files]
+Source: "..\..\server-win\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Parameters: "--tray"
+Name: "{group}\Show Auth Token"; Filename: "cmd.exe"; Parameters: "/k """"{app}\{#AppExeName}"" --show-token --config-dir ""{commonappdata}\WireDesk"""""
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
+
+[Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WireDesk"; ValueData: """{app}\{#AppExeName}"" --tray"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "cmd.exe"; Parameters: "/c mkdir ""{commonappdata}\WireDesk"" 2>nul & icacls ""{commonappdata}\WireDesk"" /inheritance:r /grant:r ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"" ""*S-1-5-32-545:(OI)(CI)RX"""; StatusMsg: "Securing WireDesk configuration directory..."; Flags: runhidden waituntilterminated
+Filename: "{app}\{#AppExeName}"; Parameters: "--install-service"; StatusMsg: "Installing WireDesk Windows Service (Lock Screen & UAC support)..."; Flags: runhidden waituntilterminated
+Filename: "{app}\{#AppExeName}"; Parameters: "--tray"; Description: "Launch WireDesk tray icon"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallWireDeskService"
+Filename: "taskkill.exe"; Parameters: "/F /IM {#AppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillWireDeskTray"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // Stop existing service and tray processes before overwriting wiredesk-server.exe on upgrade.
+  Exec('sc.exe', 'stop WireDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
+  Result := '';
+end;
