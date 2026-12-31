@@ -1,4 +1,5 @@
 //! WireDesk native Windows remote desktop server CLI and service entry point.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod backend;
 mod config;
@@ -57,9 +58,12 @@ struct Cli {
     /// Generate and save a new auth token
     #[arg(long)]
     reset_token: bool,
-    /// Run with a Windows Notification Area tray icon
+    /// Run with a Windows Notification Area tray icon (default on Windows when no mode flag is set)
     #[arg(long)]
     tray: bool,
+    /// Run in foreground headless CLI mode without a tray icon
+    #[arg(long)]
+    headless: bool,
     /// Run as the Windows SCM SYSTEM service (internal)
     #[arg(long)]
     service: bool,
@@ -148,7 +152,57 @@ async fn run_headless(cfg: ServerConfig, use_mock: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    const CLI_FLAGS: &[&str] = &[
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--show-token",
+        "--reset-token",
+        "--headless",
+        "--install-service",
+        "--uninstall-service",
+        "--mock",
+    ];
+    let wants_console = std::env::args()
+        .skip(1)
+        .any(|arg| CLI_FLAGS.iter().any(|flag| arg == *flag));
+    if wants_console {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
+fn should_prefer_program_data(cli: &Cli) -> bool {
+    if cli.helper || cli.service {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if crate::config::default_config_dir(true)
+            .join("config.json")
+            .exists()
+            || win::service::query_service_running().is_some()
+        {
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        cli.tray
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     let cli = Cli::parse();
     init_logging(cli.verbose);
 
@@ -180,7 +234,7 @@ fn main() {
         }
     }
 
-    let prefer_program_data = cli.helper || cli.service || cli.tray;
+    let prefer_program_data = should_prefer_program_data(&cli);
     let mut cfg = match load_or_create_config(cli.config_dir.clone(), cli.reset_token, prefer_program_data) {
         Ok(c) => c,
         Err(err) => {
@@ -197,12 +251,15 @@ fn main() {
     apply_overrides(&mut cfg, &cli);
 
     #[cfg(windows)]
-    if cli.tray {
-        if let Err(err) = win::tray::run_tray(cfg) {
-            error!("{err}");
-            std::process::exit(1);
+    {
+        let default_to_tray = !cli.headless && !cli.helper && !cli.mock;
+        if cli.tray || default_to_tray {
+            if let Err(err) = win::tray::run_tray(cfg) {
+                error!("{err}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
     }
 
     let rt = match tokio::runtime::Runtime::new() {

@@ -91,7 +91,7 @@ The Windows server is a native, single-binary **Rust** executable speaking the e
 - Native **Win32 notification tray** (`Shell_NotifyIconW`) with **Copy Auth Token**, **Show Connection Info**, and **Start / Stop Server**.
 
 ### Install via Setup Installer (recommended)
-Download `WireDesk-Setup-0.1.3.exe` from the `build-windows` GitHub Actions artifact (or build locally with Inno Setup 6) and run it as Administrator. It installs `wiredesk-server.exe`, registers and starts the `WireDesk` service (config stored in `%ProgramData%\WireDesk\config.json`), and adds the tray icon to Windows startup.
+Download `WireDesk-Setup-0.1.4.exe` from the latest GitHub Release or `build-windows` Actions artifact (or build locally with Inno Setup 6) and run it as Administrator. It installs `wiredesk-server.exe`, registers and starts the `WireDesk` service (config stored in `%ProgramData%\WireDesk\config.json`), and adds the tray icon to Windows startup.
 
 Restrict Windows Firewall so port `5909` is only reachable from your WireGuard interface/subnet (e.g., `10.0.0.0/24`):
 ```powershell
@@ -103,8 +103,11 @@ New-NetFirewallRule -DisplayName "WireDesk (WireGuard)" -Direction Inbound -Prot
 cargo test --manifest-path server-win/Cargo.toml
 cargo build --manifest-path server-win/Cargo.toml --release
 
-# Portable user mode (no service, tray icon only):
-.\server-win\target\release\wiredesk-server.exe --tray
+# Portable user mode (double-clicking wiredesk-server.exe also starts directly in the taskbar tray, no console window):
+.\server-win\target\release\wiredesk-server.exe
+
+# Explicit foreground CLI mode (for debugging):
+.\server-win\target\release\wiredesk-server.exe --headless
 
 # Service mode (run PowerShell as Administrator, enables Lock Screen & UAC):
 .\server-win\target\release\wiredesk-server.exe --install-service

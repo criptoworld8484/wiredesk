@@ -1,5 +1,5 @@
 #define AppName "WireDesk"
-#define AppVersion "0.1.3"
+#define AppVersion "0.1.4"
 #define AppPublisher "WireDesk"
 #define AppExeName "wiredesk-server.exe"
 
