@@ -153,6 +153,10 @@ class WireDeskClient(
         sendText(WireDeskProtocol.encodeSettings(preset.fps, preset.quality, preset.maxWidth))
     }
 
+    fun sendFrameAck(seq: Long) {
+        sendText(WireDeskProtocol.encodeFrameAck(seq))
+    }
+
     private fun sendText(payload: String) {
         if (authenticated) {
             webSocket?.send(payload)
@@ -192,6 +196,7 @@ class WireDeskClient(
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
                 val bmp = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, opts)
+                sendFrameAck(frame.sequence)
                 if (bmp != null) {
                     mainHandler.post { listener.onFrame(bmp) }
                 }

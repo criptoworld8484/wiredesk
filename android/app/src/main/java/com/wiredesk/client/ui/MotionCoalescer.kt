@@ -67,3 +67,68 @@ class MotionCoalescer(
         }
     }
 }
+
+/**
+ * Leading+trailing edge coalescer for absolute normalized pointer coordinates.
+ * Always keeps only the latest (nx, ny) position within each [intervalMs] window.
+ */
+class AbsMotionCoalescer(
+    private val scheduleFlush: (Long, Runnable) -> Unit,
+    private val cancelFlush: (Runnable) -> Unit,
+    private val onEmit: (Float, Float) -> Unit,
+    private val intervalMs: Long = 16L,
+) {
+    private var hasPending = false
+    private var pendingX = 0f
+    private var pendingY = 0f
+    private var lastEmitMs = -intervalMs
+    private var scheduled = false
+
+    private val flushRunnable = Runnable {
+        scheduled = false
+        emitPending(lastEmitMs + intervalMs)
+    }
+
+    fun onEvent(nx: Float, ny: Float, nowMs: Long) {
+        pendingX = nx
+        pendingY = ny
+        hasPending = true
+        val elapsed = nowMs - lastEmitMs
+        if (elapsed >= intervalMs) {
+            if (scheduled) {
+                cancelFlush(flushRunnable)
+                scheduled = false
+            }
+            emitPending(nowMs)
+        } else if (!scheduled) {
+            scheduled = true
+            val delay = (intervalMs - elapsed).coerceAtLeast(1L)
+            scheduleFlush(delay, flushRunnable)
+        }
+    }
+
+    fun flush(nowMs: Long) {
+        if (scheduled) {
+            cancelFlush(flushRunnable)
+            scheduled = false
+        }
+        emitPending(nowMs)
+    }
+
+    fun cancel() {
+        if (scheduled) {
+            cancelFlush(flushRunnable)
+            scheduled = false
+        }
+        hasPending = false
+    }
+
+    private fun emitPending(nowMs: Long) {
+        if (!hasPending) return
+        val nx = pendingX
+        val ny = pendingY
+        hasPending = false
+        lastEmitMs = nowMs
+        onEmit(nx, ny)
+    }
+}

@@ -88,6 +88,12 @@ object WireDeskProtocol {
             .put("type", "ping")
             .put("ts", tsMillis)
             .toString()
+
+    fun encodeFrameAck(seq: Long): String =
+        JSONObject()
+            .put("type", "frame_ack")
+            .put("seq", seq)
+            .toString()
 }
 
 object KeySyms {

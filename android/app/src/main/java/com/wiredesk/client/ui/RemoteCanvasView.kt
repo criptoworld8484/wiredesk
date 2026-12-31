@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -17,7 +18,6 @@ import android.view.View
 import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.sqrt
 
 /**
  * Displays the remote desktop stream with RealVNC-style pinch-to-zoom (up to 5x) and pan
@@ -63,6 +63,19 @@ class RemoteCanvasView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = 4f
     }
+    private val cursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val cursorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 18, 22, 28)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val cursorPath = Path()
+    private val cursorPoint = FloatArray(2)
+    private val pointerController = PointerController()
 
     private val baseMatrix = Matrix()
     private val drawMatrix = Matrix()
@@ -75,13 +88,15 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var panX = 0f
     private var panY = 0f
 
+    private val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    private val moveSlopPx = 4.5f * density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
     private val handler = Handler(Looper.getMainLooper())
-    private val motionCoalescer = MotionCoalescer(
+    private val absCoalescer = AbsMotionCoalescer(
         scheduleFlush = { delayMs, runnable -> handler.postDelayed(runnable, delayMs) },
         cancelFlush = { runnable -> handler.removeCallbacks(runnable) },
-        onEmit = { dx, dy -> inputListener?.onMoveRel(dx, dy) },
+        onEmit = { nx, ny -> inputListener?.onMoveAbs(nx, ny) },
         intervalMs = 16L,
     )
 
@@ -141,19 +156,22 @@ class RemoteCanvasView @JvmOverloads constructor(
     private val longPressRunnable = Runnable {
         if (!movedBeyondSlop && !sawMultiTouch) {
             if (inputMode == InputMode.TOUCHPAD) {
-                motionCoalescer.flush(SystemClock.uptimeMillis())
+                absCoalescer.flush(SystemClock.uptimeMillis())
                 isDraggingLeft = true
                 dragIndicatorActive = true
+                inputListener?.onMoveAbs(pointerController.cursorNx, pointerController.cursorNy)
                 inputListener?.onButton("left", true)
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 invalidate()
             } else {
-                motionCoalescer.flush(SystemClock.uptimeMillis())
+                absCoalescer.flush(SystemClock.uptimeMillis())
                 mapToNormalized(downX, downY)?.let { (nx, ny) ->
+                    pointerController.setNormalized(nx, ny)
                     inputListener?.onMoveAbs(nx, ny)
                     inputListener?.onButton("right", true)
                     inputListener?.onButton("right", false)
                     performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    invalidate()
                 }
             }
         }
@@ -215,9 +233,33 @@ class RemoteCanvasView @JvmOverloads constructor(
 
         canvas.drawBitmap(bmp, drawMatrix, bitmapPaint)
 
+        cursorPoint[0] = pointerController.cursorNx * bmp.width.toFloat()
+        cursorPoint[1] = pointerController.cursorNy * bmp.height.toFloat()
+        drawMatrix.mapPoints(cursorPoint)
+        val cx = cursorPoint[0]
+        val cy = cursorPoint[1]
+
         if (dragIndicatorActive) {
-            canvas.drawCircle(lastX, lastY, 32f, indicatorPaint)
+            canvas.drawCircle(cx, cy, 18f * density, indicatorPaint)
         }
+        if (inputMode == InputMode.TOUCHPAD) {
+            drawVirtualCursor(canvas, cx, cy)
+        }
+    }
+
+    private fun drawVirtualCursor(canvas: Canvas, x: Float, y: Float) {
+        val s = 10f * density
+        cursorPath.reset()
+        cursorPath.moveTo(x, y)
+        cursorPath.lineTo(x, y + 1.65f * s)
+        cursorPath.lineTo(x + 0.44f * s, y + 1.25f * s)
+        cursorPath.lineTo(x + 0.74f * s, y + 1.85f * s)
+        cursorPath.lineTo(x + 0.98f * s, y + 1.72f * s)
+        cursorPath.lineTo(x + 0.68f * s, y + 1.13f * s)
+        cursorPath.lineTo(x + 1.18f * s, y + 1.13f * s)
+        cursorPath.close()
+        canvas.drawPath(cursorPath, cursorFillPaint)
+        canvas.drawPath(cursorPath, cursorStrokePaint)
     }
 
     private fun mapToNormalized(vx: Float, vy: Float): Pair<Float, Float>? {
@@ -305,7 +347,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                             val steps = (scrollAccumY / stepPx).toInt()
                             if (steps != 0) {
                                 scrollAccumY -= steps * stepPx
-                                motionCoalescer.flush(SystemClock.uptimeMillis())
+                                absCoalescer.flush(SystemClock.uptimeMillis())
                                 inputListener?.onScroll(0, steps)
                             }
                         }
@@ -319,23 +361,27 @@ class RemoteCanvasView @JvmOverloads constructor(
 
                 if (sawMultiTouch) return true
 
-                val dx = event.x - lastX
-                val dy = event.y - lastY
-                if (!movedBeyondSlop && hypot(event.x - downX, event.y - downY) > touchSlop) {
+                val justCrossedSlop = !movedBeyondSlop && hypot(event.x - downX, event.y - downY) > moveSlopPx
+                if (justCrossedSlop) {
                     movedBeyondSlop = true
                     if (!isDraggingLeft) {
                         handler.removeCallbacks(longPressRunnable)
                     }
                 }
-                if (inputMode == InputMode.TOUCHPAD && (movedBeyondSlop || isDraggingLeft)) {
-                    val sensitivity = 1.4f / sqrt(userScale)
-                    motionCoalescer.onEvent(
-                        dx * sensitivity,
-                        dy * sensitivity,
-                        SystemClock.uptimeMillis(),
-                    )
-                    if (dragIndicatorActive) {
+                val dx = if (justCrossedSlop && !isDraggingLeft) event.x - downX else event.x - lastX
+                val dy = if (justCrossedSlop && !isDraggingLeft) event.y - downY else event.y - lastY
+                if (movedBeyondSlop || isDraggingLeft) {
+                    val now = SystemClock.uptimeMillis()
+                    if (inputMode == InputMode.TOUCHPAD) {
+                        val (nx, ny) = pointerController.moveByPixels(dx, dy, density, userScale)
+                        absCoalescer.onEvent(nx, ny, now)
                         invalidate()
+                    } else {
+                        mapToNormalized(event.x, event.y)?.let { (nx, ny) ->
+                            pointerController.setNormalized(nx, ny)
+                            absCoalescer.onEvent(nx, ny, now)
+                            invalidate()
+                        }
                     }
                 }
                 lastX = event.x
@@ -345,7 +391,8 @@ class RemoteCanvasView @JvmOverloads constructor(
 
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount == 2 && !multiTouchMoved && inputMode == InputMode.TOUCHPAD) {
-                    motionCoalescer.flush(SystemClock.uptimeMillis())
+                    absCoalescer.flush(SystemClock.uptimeMillis())
+                    inputListener?.onMoveAbs(pointerController.cursorNx, pointerController.cursorNy)
                     inputListener?.onButton("right", true)
                     inputListener?.onButton("right", false)
                     multiTouchMoved = true
@@ -355,7 +402,7 @@ class RemoteCanvasView @JvmOverloads constructor(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(longPressRunnable)
-                motionCoalescer.flush(SystemClock.uptimeMillis())
+                absCoalescer.flush(SystemClock.uptimeMillis())
                 twoFingerGesture = TwoFingerGesture.UNDECIDED
                 if (isDraggingLeft) {
                     isDraggingLeft = false
@@ -364,13 +411,16 @@ class RemoteCanvasView @JvmOverloads constructor(
                     invalidate()
                 } else if (!sawMultiTouch && !movedBeyondSlop && event.actionMasked == MotionEvent.ACTION_UP) {
                     if (inputMode == InputMode.TOUCHPAD) {
+                        inputListener?.onMoveAbs(pointerController.cursorNx, pointerController.cursorNy)
                         inputListener?.onButton("left", true)
                         inputListener?.onButton("left", false)
                     } else {
                         mapToNormalized(event.x, event.y)?.let { (nx, ny) ->
+                            pointerController.setNormalized(nx, ny)
                             inputListener?.onMoveAbs(nx, ny)
                             inputListener?.onButton("left", true)
                             inputListener?.onButton("left", false)
+                            invalidate()
                         }
                     }
                 }
@@ -382,7 +432,7 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
-        motionCoalescer.cancel()
+        absCoalescer.cancel()
         handler.removeCallbacks(longPressRunnable)
         super.onDetachedFromWindow()
     }

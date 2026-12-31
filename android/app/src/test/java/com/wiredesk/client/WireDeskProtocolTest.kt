@@ -79,5 +79,9 @@ class WireDeskProtocolTest {
         val ping = JSONObject(WireDeskProtocol.encodePing(12345L))
         assertEquals("ping", ping.getString("type"))
         assertEquals(12345L, ping.getLong("ts"))
+
+        val ack = JSONObject(WireDeskProtocol.encodeFrameAck(77L))
+        assertEquals("frame_ack", ack.getString("type"))
+        assertEquals(77L, ack.getLong("seq"))
     }
 }
